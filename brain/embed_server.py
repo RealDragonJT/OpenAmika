@@ -22,6 +22,8 @@ The brain meters each call as provider "local", priced at zero in config/pricing
 from __future__ import annotations
 
 import argparse
+import gc
+import importlib.util
 import json
 import math
 import os
@@ -84,8 +86,11 @@ class LocalEncoder:
         self.model_id, self.dims, self.tag, self.device = model_id, dims, tag, device
         td = {"fp16": torch.float16, "bf16": torch.bfloat16, "fp32": torch.float32}[dtype]
         t0 = time.perf_counter()
-        self.model = SentenceTransformer(model_id, device=device, model_kwargs={"torch_dtype": td})
-        self.model.to(td)
+        self.model = SentenceTransformer(
+            model_id,
+            device=device,
+            model_kwargs={"torch_dtype": td, "low_cpu_mem_usage": True},
+        )
         self.model.eval()
         limit = self.model.max_seq_length or max_length
         self.model.max_seq_length = min(max_length, limit)
@@ -95,14 +100,41 @@ class LocalEncoder:
         if self.native and self.native < dims:
             raise RuntimeError(f"{model_id} produces {self.native} dims, fewer than the configured {dims}")
         self.encode(["warm-up"], "query")
+        gc.collect()
+        if str(device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        if os.name == "nt":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                k32.GetCurrentProcess.restype = ctypes.c_void_p
+                psapi = ctypes.windll.psapi
+                psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+                psapi.EmptyWorkingSet.restype = ctypes.c_bool
+                psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+            except Exception:
+                pass
 
     def encode(self, texts, task_type: str):
+        torch = self.torch
         with self.lock:
-            with self.torch.inference_mode():
+            with torch.inference_mode():
                 out = self.model.encode(list(texts), batch_size=32, convert_to_tensor=True,
                                         normalize_embeddings=False, show_progress_bar=False)
-            raw = out.float().cpu().tolist()
-        return finish(raw, self.dims)
+                if out.ndim == 1:
+                    out = out.unsqueeze(0)
+                if self.dims > out.shape[-1]:
+                    raise ValueError(f"dims {self.dims} exceeds the model's native {out.shape[-1]}")
+                out = out.float()
+                norms = torch.linalg.norm(out, dim=-1, keepdim=True)
+                if not bool(torch.isfinite(norms).all()) or bool((norms == 0).any()):
+                    raise ValueError("non-finite or zero vector")
+                out = (out / norms)[:, :self.dims]
+                norms2 = torch.linalg.norm(out, dim=-1, keepdim=True)
+                if not bool(torch.isfinite(norms2).all()) or bool((norms2 == 0).any()):
+                    raise ValueError("non-finite or zero vector after truncation")
+                out = out / norms2
+                return out.cpu().tolist()
 
     def token_count(self, texts) -> int:
         ids = self.model.tokenizer(list(texts), add_special_tokens=True, truncation=True,
@@ -117,6 +149,7 @@ def make_server(encoder, host: str, port: int) -> ThreadingHTTPServer:
     counter = {"requests": 0, "errors": 0}
 
     class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
         server_version = "amika-embed/1"
 
         def log_message(self, fmt, *args):   # keep the console for our own lines
@@ -168,32 +201,21 @@ def make_server(encoder, host: str, port: int) -> ThreadingHTTPServer:
                              "usage": {"prompt_tokens": tokens, "completion_tokens": 0, "total_tokens": tokens},
                              "ms": round((time.perf_counter() - t0) * 1000.0, 1)})
 
-    return ThreadingHTTPServer((host, port), Handler)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    return server
 
 
 def check(model_id: str) -> int:
-    """Imports and cached weights only; no model is loaded, nothing is downloaded."""
-    try:
-        import torch
-        import sentence_transformers
-        import transformers
-    except ImportError as exc:
-        print(f"embed_server check failed: {exc}")
+    """Fast import-spec and cached-weights check; avoids importing heavy torch/transformers."""
+    missing = [m for m in ("torch", "sentence_transformers", "transformers") if importlib.util.find_spec(m) is None]
+    if missing:
+        print(f"embed_server check failed: missing {', '.join(missing)}")
         return 1
-    if os.path.isdir(model_id):
-        path = model_id
-    else:
-        try:
-            from huggingface_hub import snapshot_download
-            path = snapshot_download(model_id, local_files_only=True)
-        except Exception as exc:
-            # not an error: the first start downloads it (online once), later starts run offline
-            print(f"embed_server check: torch {torch.__version__} cuda={torch.cuda.is_available()}; "
-                  f"{model_id} not cached yet ({type(exc).__name__}): the first start downloads it (~2.3 GB for bge-m3)")
-            return 0
-    print(f"embed_server check: torch {torch.__version__} cuda={torch.cuda.is_available()} "
-          f"sentence-transformers {sentence_transformers.__version__} transformers {transformers.__version__}; "
-          f"{model_id} cached at {path}")
+    if os.path.isdir(model_id) or cached_snapshot(model_id):
+        print(f"embed_server check: all importable; {model_id} cached")
+        return 0
+    print(f"embed_server check: all importable; {model_id} not cached yet: the first start downloads it (~2.3 GB for bge-m3)")
     return 0
 
 

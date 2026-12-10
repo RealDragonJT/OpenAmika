@@ -7,6 +7,7 @@
   "messengers_port": 5215,
   "local_model_url": "http://127.0.0.1:11434/v1/chat/completions",
   "speech_device": "cuda:0",
+  "speech_idle_unload_s": 300,
   "tts_url": "http://127.0.0.1:8002",
   "tts_character": "MekaHime_Amika",
   "embedder": {
@@ -28,6 +29,8 @@
     "max_tokens": 60,
     "max_dps": 1.0,
     "device": "cuda",
+    "lazy": true,
+    "idle_unload_s": 300,
     "load_timeout_s": 900
   },
   "services": {

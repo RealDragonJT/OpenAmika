@@ -435,7 +435,7 @@ class SenseVoiceEncoderSmall(nn.Module):
         xs_pad: torch.Tensor,
         ilens: torch.Tensor,
     ):
-        masks = sequence_mask(ilens, device=ilens.device)[:, None, :]
+        masks = sequence_mask(ilens, device=ilens.device)[:, None, :].to(dtype=xs_pad.dtype)
 
         xs_pad *= self.output_size() ** 0.5
 
@@ -638,6 +638,7 @@ class SenseVoiceSmall(nn.Module):
 
         return loss_rich, acc_rich
 
+    @torch.inference_mode()
     def inference(
         self,
         data_in,
@@ -677,7 +678,8 @@ class SenseVoiceSmall(nn.Module):
                 speech_lengths.sum().item() * frontend.frame_shift * frontend.lfr_n / 1000
             )
 
-        speech = speech.to(device=kwargs["device"])
+        model_dtype = self.embed.weight.dtype
+        speech = speech.to(device=kwargs["device"], dtype=model_dtype)
         speech_lengths = speech_lengths.to(device=kwargs["device"])
 
         language = kwargs.get("language", "auto")

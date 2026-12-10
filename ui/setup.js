@@ -87,8 +87,8 @@
       const s = v.service;
       const fresh = [];
       fresh.push(s
-        ? add(s.model_loaded ? "ok" : "warn", "VLM service",
-              `${s.model || "?"} · ${s.model_loaded ? "model loaded" : "loading…"} · feed ${s.feed_connected ? "connected" : "waiting"} · ${s.frames_seen || 0} frames`)
+        ? add((s.model_loaded || s.status === "idle") ? "ok" : "warn", "VLM service",
+              `${s.model || "?"} · ${s.model_loaded ? "model loaded" : (s.status === "idle" ? "lazy · idle (0 VRAM)" : "loading…")} · feed ${s.feed_connected ? "connected" : "waiting"} · ${s.frames_seen || 0} frames`)
         : add("err", "VLM service", `unreachable at ${v.url} — check logs/vision.log`));
       fresh.push(add(v.camera_clients ? "ok" : "warn", "Camera feed",
         v.camera_clients ? `${v.camera_clients} camera client(s) streaming` : "no camera — press the camera button on the Use page"));
@@ -101,6 +101,50 @@
   }
   loadVision();
   setInterval(() => { if (!document.hidden) loadVision(); }, 3000);
+
+  // ───────────────────── idle GPU/RAM unload controls ─────────────────────
+  async function loadResourceSettings() {
+    const spEl = $("resSpeechIdle"), viEl = $("resVisionIdle"), note = $("resIdleNote");
+    if (!spEl || !viEl) return;
+    try {
+      const r = await getJSON("/api/resource_settings");
+      if (typeof r.speech_idle_unload_s === "number") spEl.value = String(r.speech_idle_unload_s);
+      if (typeof r.vision_idle_unload_s === "number") viEl.value = String(r.vision_idle_unload_s);
+      const states = [
+        `STT: ${r.stt_loaded ? "loaded" : "idle"}`,
+        r.tts_status ? `TTS: ${r.tts_status}` : null,
+        r.vision_status ? `Vision: ${r.vision_status}` : null,
+      ].filter(Boolean);
+      if (note && states.length) {
+        note.textContent = `${states.join(" · ")} — models reload automatically on demand.`;
+      }
+    } catch (_) {}
+  }
+  if ($("resIdleSave")) {
+    $("resIdleSave").addEventListener("click", async () => {
+      const sp = Math.max(0, parseInt($("resSpeechIdle").value || "0", 10) || 0);
+      const vi = Math.max(0, parseInt($("resVisionIdle").value || "0", 10) || 0);
+      try {
+        await postAction("/api/resource_settings", "resource-settings", {
+          speech_idle_unload_s: sp,
+          vision_idle_unload_s: vi,
+        });
+        toast(`Idle unload updated: speech ${sp}s, vision ${vi}s.`);
+        loadResourceSettings();
+      } catch (error) { toast(String(error.message || error), true); }
+    });
+  }
+  if ($("resUnloadNow")) {
+    $("resUnloadNow").addEventListener("click", async () => {
+      try {
+        await postAction("/api/resource_unload", "resource-unload", {});
+        toast("Unloaded idle models from GPU/RAM.");
+        loadResourceSettings();
+        loadVision();
+      } catch (error) { toast(String(error.message || error), true); }
+    });
+  }
+  loadResourceSettings();
 
   $("meterReset").addEventListener("click", async () => {
     try {

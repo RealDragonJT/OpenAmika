@@ -47,7 +47,7 @@ def _same_vector(a, b):
 def _replace_file(target, data):
     """Durable replacement: write beside the target, fsync, rename; never a half-written file."""
     target = Path(target)
-    binary = isinstance(data, (bytes, bytearray))
+    binary = isinstance(data, (bytes, bytearray, memoryview))
     name = None
     try:
         with tempfile.NamedTemporaryFile(mode="wb" if binary else "w", encoding=None if binary else "utf-8",
@@ -104,9 +104,18 @@ class VectorBlob:
 
     def covers(self, documents):
         """True when every stored id is still a document (rows are never removed, only appended)."""
+        if isinstance(documents, LazyVectorMapping) and documents._blob is self:
+            return True
         return all(ident in documents for ident in self.ids)
 
     def extend(self, documents):
+        if isinstance(documents, LazyVectorMapping) and documents._blob is self:
+            items = list(documents._overlay.items())
+            for ident, vector in items:
+                if ident not in self.index:
+                    self.append(ident, vector)
+            documents._overlay.clear()
+            return
         for ident, vector in documents.items():
             if ident not in self.index:
                 self.append(ident, vector)
@@ -114,12 +123,59 @@ class VectorBlob:
     def digest(self):
         return self._hash.copy().hexdigest()
 
+    def row_at(self, row_index: int):
+        """Unpack a single stored float32 row on demand without materialising all rows."""
+        offset = row_index * self.dims * 4
+        return list(struct.unpack_from(f"<{self.dims}f", self.buf, offset))
+
     def rows(self):
         """The stored vectors as lists of floats, in id order."""
         return [list(row) for row in struct.iter_unpack(f"<{self.dims}f", self.buf)]
 
     def __len__(self):
         return len(self.ids)
+
+
+class LazyVectorMapping(Mapping):
+    """Mapping view over a VectorBlob plus an optional dict of newly ingested vectors.
+
+    Avoids unpacking thousands of float32 rows into Python list[float] objects (~25 KB/vector)
+    when NumPy recall reads directly from the float32 VectorBlob buffer, while keeping full
+    Mapping semantics for fallback scoring, ingestion conflict checks, and tests."""
+
+    def __init__(self, blob: VectorBlob, overlay=None):
+        self._blob = blob
+        self._overlay = dict(overlay) if overlay else {}
+
+    def __getitem__(self, key):
+        if key in self._overlay:
+            return self._overlay[key]
+        row = self._blob.index.get(key)
+        if row is not None:
+            return self._blob.row_at(row)
+        raise KeyError(key)
+
+    def __setitem__(self, key, value):
+        self._overlay[key] = value
+
+    def __contains__(self, key):
+        return key in self._overlay or key in self._blob.index
+
+    def __iter__(self):
+        seen = set()
+        for ident in self._blob.ids:
+            seen.add(ident)
+            yield ident
+        for ident in self._overlay:
+            if ident not in seen:
+                yield ident
+
+    def __len__(self):
+        extra = sum(1 for k in self._overlay if k not in self._blob.index)
+        return len(self._blob.ids) + extra
+
+    def copy(self):
+        return LazyVectorMapping(self._blob, self._overlay)
 
 
 def _read_sidecar(state_path, stored):
@@ -139,7 +195,7 @@ def _read_sidecar(state_path, stored):
     if len(ids) != int(meta.get("count", len(ids))):
         raise ValueError("The memory snapshot's vector id list does not match its recorded count")
     blob = VectorBlob.from_bytes(int(meta.get("dimensions") or 0), ids, data)
-    documents = dict(zip(blob.ids, blob.rows()))
+    documents = LazyVectorMapping(blob)
     return blob, {"documents": documents, "queries": dict(stored.get("queries") or {})}
 
 
@@ -486,17 +542,21 @@ class CandidateF(MemoryMethod):
         lang = self._lang(lang)
         excluded_ids = set(exclude_ids or ())
         self._query_vector = self._get_query_vector(query)
+        self._turn_vector_scores = None
         historical = bool(_HISTORICAL.search(query))
-        fact_packets, seen = [], set()
-        for fact, _ in self._rank(self.fact_items, query, hybrid=True) if fact_limit else ():
-            if fact["id"] in seen:
-                continue
-            packet = self._fact_packet(fact, historical, now, user_name, lang)
-            seen.update(packet["member_ids"])
-            fact_packets.append(packet)
-            if len(fact_packets) >= fact_limit:
-                break
-        ranked_events = [item for item, _ in self._rank(self.event_items, query, hybrid=True)[:event_limit]]
+        try:
+            fact_packets, seen = [], set()
+            for fact, _ in self._rank(self.fact_items, query, hybrid=True) if fact_limit else ():
+                if fact["id"] in seen:
+                    continue
+                packet = self._fact_packet(fact, historical, now, user_name, lang)
+                seen.update(packet["member_ids"])
+                fact_packets.append(packet)
+                if len(fact_packets) >= fact_limit:
+                    break
+            ranked_events = [item for item, _ in self._rank(self.event_items, query, hybrid=True)[:event_limit]]
+        finally:
+            self._turn_vector_scores = None
         excluded = [item["id"] for item in ranked_events if item["id"] in excluded_ids]
         event_packets = [self._event_packet(item, query, now, user_name, lang)
                          for item in ranked_events if item["id"] not in excluded_ids]
@@ -599,7 +659,8 @@ class CandidateF(MemoryMethod):
         if documents is None:
             documents = {k: v for k, v in vectors.items() if k not in {"queries", "__queries__"}}
         queries = vectors.get("__queries__", vectors.get("queries", {}))
-        return {"documents": dict(documents), "queries": dict(queries)}
+        docs_copy = documents.copy() if isinstance(documents, LazyVectorMapping) else dict(documents)
+        return {"documents": docs_copy, "queries": dict(queries)}
 
     def persist(self, path, inline=False):
         """Write the snapshot: events and facts as JSON, the document vectors in the binary sidecar beside it
@@ -610,11 +671,14 @@ class CandidateF(MemoryMethod):
         documents = vectors["documents"]
         stale = {file.name: file for file in sidecar_files(target)}
         if inline or not documents:
-            stored = vectors
+            if isinstance(documents, LazyVectorMapping):
+                stored = {"documents": {k: documents[k] for k in documents}, "queries": vectors["queries"]}
+            else:
+                stored = vectors
             if not documents:
                 self._vector_blob = None
         else:
-            dims = len(next(iter(documents.values())))
+            dims = documents._blob.dims if isinstance(documents, LazyVectorMapping) else len(next(iter(documents.values())))
             blob = self._vector_blob
             if blob is None or blob.dims != dims or not blob.covers(documents):
                 blob = VectorBlob(dims)
@@ -623,7 +687,7 @@ class CandidateF(MemoryMethod):
             digest = blob.digest()
             sidecar = target.with_name(f"{target.stem}.vectors-{digest[:16]}{VECTOR_SUFFIX}")
             if sidecar.name not in stale:            # unchanged vectors: the file on disk is already this one
-                _replace_file(sidecar, bytes(blob.buf))
+                _replace_file(sidecar, memoryview(blob.buf))
             stale.pop(sidecar.name, None)
             stored = {"queries": vectors["queries"],
                       "sidecar": {"file": sidecar.name, "sha256": digest, "dimensions": blob.dims,

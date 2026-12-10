@@ -17,7 +17,10 @@ class ImageAnalyzer:
             raise RuntimeError("Image analysis is busy.")
         try:
             if not self.model.is_loaded:
-                raise RuntimeError("Vision model is not loaded.")
+                if hasattr(self.model, "ensure_loaded"):
+                    self.model.ensure_loaded()
+                else:
+                    raise RuntimeError("Vision model is not loaded.")
             encoded = document.get("image", "")
             if not isinstance(encoded, str) or len(encoded) > 7 * 1024 * 1024:
                 raise ValueError("Image exceeds the size limit.")
@@ -31,11 +34,16 @@ class ImageAnalyzer:
                 if mime not in ("image/png", "image/jpeg", "image/webp", "image/gif") or mime != document.get("mime_type"):
                     raise ValueError("Unsupported image format.")
                 image.load()
-                prompt = str(document.get("prompt") or "Describe this image.")[:2000]
-                # Same lock as camera inference; one GPU generation at a time.
-                with self.model.inference_lock:
-                    inputs = self.model.preprocess(image.convert("RGB"), prompt)
-                    return self.model.generate(inputs)
+                rgb = image.convert("RGB")
+                if max(rgb.width, rgb.height) > 1280:
+                    rgb.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            del raw
+            prompt = str(document.get("prompt") or "Describe this image.")[:2000]
+            # Same lock as camera inference; one GPU generation at a time.
+            with self.model.inference_lock:
+                inputs = self.model.preprocess(rgb, prompt)
+                del rgb
+                return self.model.generate(inputs)
         finally:
             self.slot.release()
 

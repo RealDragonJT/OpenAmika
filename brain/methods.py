@@ -90,7 +90,7 @@ def _stamp(value: Any) -> float:
 
 
 class VectorIndex:
-    """Document vectors as one float64 matrix for recall. Rows are appended as ids arrive (an id's vector
+    """Document vectors as one float32 matrix for recall. Rows are appended as ids arrive (an id's vector
     never changes) into a buffer that doubles its capacity, so extending it after an ingest is cheap."""
 
     def __init__(self, dims: int, capacity: int = 1024):
@@ -98,21 +98,23 @@ class VectorIndex:
         self.ids: list[str] = []
         self.index: dict[str, int] = {}
         self.count = 0
-        self.matrix = _np.empty((max(1, int(capacity)), self.dims), dtype=_np.float64)
-        self.norms = _np.empty((max(1, int(capacity)),), dtype=_np.float64)
+        self.matrix = _np.empty((max(1, int(capacity)), self.dims), dtype=_np.float32)
+        self.norms = _np.empty((max(1, int(capacity)),), dtype=_np.float32)
+        self._seeded_blob = None
+        self._seeded_count = 0
 
     def _reserve(self, extra: int) -> None:
         need = self.count + extra
         if need > len(self.matrix):
             size = max(need, 2 * len(self.matrix))
-            matrix = _np.empty((size, self.dims), dtype=_np.float64)
+            matrix = _np.empty((size, self.dims), dtype=_np.float32)
             matrix[:self.count] = self.matrix[:self.count]
-            norms = _np.empty((size,), dtype=_np.float64)
+            norms = _np.empty((size,), dtype=_np.float32)
             norms[:self.count] = self.norms[:self.count]
             self.matrix, self.norms = matrix, norms
 
     def append_rows(self, ids: list[str], rows) -> None:
-        rows = _np.asarray(rows, dtype=_np.float64).reshape(len(ids), self.dims)
+        rows = _np.asarray(rows, dtype=_np.float32).reshape(len(ids), self.dims)
         self._reserve(len(ids))
         self.matrix[self.count:self.count + len(ids)] = rows
         self.norms[self.count:self.count + len(ids)] = _np.linalg.norm(rows, axis=1)
@@ -122,16 +124,32 @@ class VectorIndex:
             self.count += 1
 
     def extend(self, documents: Mapping) -> None:
+        blob = getattr(documents, "_blob", None)
+        overlay = getattr(documents, "_overlay", None)
+        if blob is not None and blob is self._seeded_blob and overlay is not None:
+            if len(blob.ids) > self._seeded_count:
+                new_ids = blob.ids[self._seeded_count:]
+                offset = self._seeded_count * blob.dims * 4
+                new_rows = _np.frombuffer(blob.buf, dtype="<f4", offset=offset).reshape(len(new_ids), blob.dims)
+                self.append_rows(list(new_ids), new_rows)
+                self._seeded_count = len(blob.ids)
+            missing = [ident for ident in overlay if ident not in self.index]
+            if missing:
+                self.append_rows(missing, [overlay[ident] for ident in missing])
+            return
         missing = [ident for ident in documents if ident not in self.index]
         if missing:
             self.append_rows(missing, [documents[ident] for ident in missing])
 
     def covers(self, documents: Mapping) -> bool:
+        blob = getattr(documents, "_blob", None)
+        if blob is not None and blob is self._seeded_blob:
+            return True
         return all(ident in documents for ident in self.ids)
 
     def scores(self, query) -> list[float] | None:
         """Cosine of every stored row with the query, in row order (0 where a norm is 0)."""
-        vector = _np.asarray(query, dtype=_np.float64)
+        vector = _np.asarray(query, dtype=_np.float32)
         if vector.shape != (self.dims,) or not self.count:
             return None
         query_norm = float(_np.linalg.norm(vector))
@@ -338,6 +356,9 @@ class MemoryMethod:
         when the per-item Python path must be used: no numpy, switched off, or vectors not a mapping."""
         if not NUMPY_RECALL or _np is None or self._query_vector is None or not isinstance(self.vectors, Mapping):
             return None
+        cached = getattr(self, "_turn_vector_scores", None)
+        if cached is not None:
+            return cached
         documents = self.vectors.get("documents", self.vectors.get("vectors", self.vectors))
         if not isinstance(documents, Mapping) or not documents:
             return None
@@ -345,9 +366,11 @@ class MemoryMethod:
         if index is None or not index.covers(documents):
             index = None
             seed = getattr(self, "_vector_blob", None)      # the persisted float32 rows (f_method.VectorBlob)
-            if seed is not None and seed.ids and all(ident in documents for ident in seed.ids):
+            if seed is not None and seed.ids and (getattr(documents, "_blob", None) is seed or all(ident in documents for ident in seed.ids)):
                 index = VectorIndex(seed.dims, capacity=len(seed.ids) + 256)
-                index.append_rows(list(seed.ids), _np.frombuffer(bytes(seed.buf), dtype="<f4").reshape(len(seed.ids), seed.dims))
+                index.append_rows(list(seed.ids), _np.frombuffer(seed.buf, dtype="<f4").reshape(len(seed.ids), seed.dims))
+                index._seeded_blob = seed
+                index._seeded_count = len(seed.ids)
             else:
                 index = VectorIndex(len(next(iter(documents.values()))), capacity=len(documents) + 256)
         try:
@@ -356,7 +379,10 @@ class MemoryMethod:
             return None                                     # a malformed vector: the Python path skips it
         self._vector_index = index
         scores = index.scores(self._query_vector)
-        return None if scores is None else (index, scores)
+        result = None if scores is None else (index, scores)
+        if hasattr(self, "_turn_vector_scores"):
+            self._turn_vector_scores = result
+        return result
 
     def _rank(self, items: list[dict], query: str, hybrid: bool = False) -> list[tuple[dict, float]]:
         lexical = self._bm25(items, query)

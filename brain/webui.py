@@ -6,7 +6,8 @@ OpenAmika：模板占位符布局（静态前缀在 {daily_context} 之前）、
 from flask import Flask, render_template, request, jsonify, Response
 from flask_cors import CORS
 from flask_socketio import SocketIO
-import requests as http_requests
+import requests as _requests_mod
+from requests.adapters import HTTPAdapter
 import contextlib
 import json
 import random
@@ -14,8 +15,6 @@ import os
 import uuid
 from pathlib import Path
 from dotenv import load_dotenv
-from google import genai
-from google.genai import types
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import threading
@@ -23,6 +22,18 @@ import time as _time
 import re
 
 import po_contract
+
+# Pooled HTTP session (keep-alive across OpenRouter / Alibaba / Ollama / local embedder calls).
+http_requests = _requests_mod.Session()
+_http_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=32)
+http_requests.mount("http://", _http_adapter)
+http_requests.mount("https://", _http_adapter)
+http_requests.RequestException = _requests_mod.RequestException
+http_requests.Timeout = _requests_mod.Timeout
+http_requests.ConnectionError = _requests_mod.ConnectionError
+http_requests.HTTPError = _requests_mod.HTTPError
+genai = None
+types = None
 
 # Her clock. build_f.json "timezone" (an IANA name such as America/Los_Angeles) is set from the Setup page
 # and hot-applied through this module's globals (f_persona); absent or invalid → Asia/Tokyo, the stack's
@@ -2308,25 +2319,36 @@ def _stream_anthropic(parts: dict, model: str, api_key: str = None,
     _log_anthropic_usage(usage)
 
 
+def _ensure_genai():
+    global genai, types
+    if genai is None or types is None:
+        from google import genai as _genai
+        from google.genai import types as _types
+        genai, types = _genai, _types
+    return genai, types
+
+
 def _get_gemini_client():
     """懒加载 Gemini client"""
     global _gemini_client
     if _gemini_client is None:
         if not GEMINI_KEY:
             raise ValueError("GEMINI_API_KEY 未配置")
-        _gemini_client = genai.Client(api_key=GEMINI_KEY)
+        g, _ = _ensure_genai()
+        _gemini_client = g.Client(api_key=GEMINI_KEY)
     return _gemini_client
 
 
-def _gemini_config(parts: dict, model: str = "") -> types.GenerateContentConfig:
+def _gemini_config(parts: dict, model: str = ""):
+    _, t = _ensure_genai()
     is_pro = "pro" in model.lower()
     if is_pro:
-        return types.GenerateContentConfig(
+        return t.GenerateContentConfig(
             system_instruction=parts["system"],
         )
-    return types.GenerateContentConfig(
+    return t.GenerateContentConfig(
         system_instruction=parts["system"],
-        thinking_config=types.ThinkingConfig(thinking_budget=0),
+        thinking_config=t.ThinkingConfig(thinking_budget=0),
     )
 
 

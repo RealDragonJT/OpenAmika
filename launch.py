@@ -318,6 +318,10 @@ def port_move_row(move):
 
 
 def http_json(url, timeout=2):
+    parsed = urlsplit(str(url))
+    if parsed.hostname in ('127.0.0.1', 'localhost') and parsed.port:
+        if not port_open(parsed.port, parsed.hostname, timeout=min(0.06, float(timeout))):
+            return None
     try:
         with urlopen(url, timeout=timeout) as response:
             body = response.read()
@@ -693,6 +697,7 @@ class Service:
         self.state = 'off'          # off | starting | up | external | failed | timeout | exited
         self.detail = ''
         self.started_at = None
+        self._last_timeout_poll = 0.0
         self.last_line = ''         # latest meaningful log line (LogWatch)
         self.last_activity = 0.0    # monotonic time of that line
         self.why = ''               # why it is not up, in words (start_failure; item 33)
@@ -721,15 +726,21 @@ class Service:
             self.state, self.detail = 'external', 'running already — started elsewhere, left alone at exit'
             return
         LOGS.mkdir(exist_ok=True)
-        handle = open(self.log, 'ab')
-        handle.write(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} {APP} starting {self.name}: {' '.join(self.cmd)}\n".encode('utf-8'))
-        handle.flush()
-        env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1', **self.env}
-        kwargs = dict(cwd=self.cwd, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT)
-        if os.name == 'nt':
-            kwargs['creationflags'] = NO_WINDOW
         try:
-            self.proc = subprocess.Popen(self.cmd, **kwargs)
+            if self.log.exists() and self.log.stat().st_size > 20 * 1024 * 1024:
+                old = self.log.with_suffix(self.log.suffix + '.old')
+                os.replace(self.log, old)
+        except OSError:
+            pass
+        env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1', **self.env}
+        try:
+            with open(self.log, 'ab') as handle:
+                handle.write(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} {APP} starting {self.name}: {' '.join(self.cmd)}\n".encode('utf-8'))
+                handle.flush()
+                kwargs = dict(cwd=self.cwd, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT)
+                if os.name == 'nt':
+                    kwargs['creationflags'] = NO_WINDOW
+                self.proc = subprocess.Popen(self.cmd, **kwargs)
         except OSError as error:
             self.state, self.detail = 'failed', f'could not start: {error}'
             log(f'{self.name}: could not start: {error}')
@@ -747,20 +758,29 @@ class Service:
             self.detail = f'exited with code {self.proc.returncode} — see logs/{self.log.name}'
             log(f'{self.name}: {self.detail}')
             return
+        if self.state == 'timeout':
+            now = time.monotonic()
+            if now - self._last_timeout_poll < 5.0:
+                return
+            self._last_timeout_poll = now
         if self.state in ('starting', 'timeout') and self.is_up():
             self.state, self.detail = 'up', ''
             log(f'{self.name}: up')
         elif self.state == 'starting' and self.started_at and time.monotonic() - self.started_at > self.timeout:
             self.state, self.detail = 'timeout', f'no answer after {int(self.timeout)}s — still running, see logs/{self.log.name}'
+            self._last_timeout_poll = time.monotonic()
             log(f'{self.name}: {self.detail}')
 
     def wait_up(self, timeout=None, tick=None):
         deadline = time.monotonic() + (timeout or self.timeout)
         while self.state == 'starting' and time.monotonic() < deadline:
-            self.poll()
             if tick:
                 tick()
-            time.sleep(0.4)
+            else:
+                self.poll()
+            if self.state != 'starting':
+                break
+            time.sleep(0.15)
         self.poll()
         return self.state in ('up', 'external')
 
@@ -936,14 +956,26 @@ def load_tools():
 def configured_services(cfg):
     """settings.json "services": {name: {enabled, command, cwd, env, health|port, timeout_s, after}}."""
     out = []
+    speech_idle = cfg.get('speech_idle_unload_s', 300)
+    try:
+        speech_idle = max(0, int(speech_idle))
+    except (TypeError, ValueError):
+        speech_idle = 300
     for name, spec in (cfg.get('services') or {}).items():
         if not isinstance(spec, dict) or not spec.get('enabled', True) or not spec.get('command'):
             continue
         cmd = list(spec['command'])
         cmd[0] = str(resolve(cmd[0])) if ('/' in cmd[0] or '\\' in cmd[0]) and not Path(cmd[0]).is_absolute() else cmd[0]
+        cwd = resolve(spec.get('cwd') or '.')
+        # Pass idle-unload & single-slot batch-size defaults to our vendored TTS server when not explicitly overridden.
+        if name == 'tts' and any(str(a).endswith('main.py') for a in cmd) and cwd.name == 'tts-engine':
+            if '--idle-unload-s' not in cmd and speech_idle > 0:
+                cmd.extend(['--idle-unload-s', str(speech_idle)])
+            if '--batch-size' not in cmd:
+                cmd.extend(['--batch-size', '1'])
         env = {k: (str(resolve(v)) if isinstance(v, str) and v.startswith(('IoT', 'Hermes', 'Nanomuse', 'vendor', 'logs', 'servers')) else str(v))
                for k, v in (spec.get('env') or {}).items()}
-        out.append(Service(name, cmd, cwd=resolve(spec.get('cwd') or '.'), env=env, health=spec.get('health'),
+        out.append(Service(name, cmd, cwd=cwd, env=env, health=spec.get('health'),
                            port=spec.get('port'), timeout=int(spec.get('timeout_s', 60)), after=spec.get('after'),
                            url=spec.get('url')))
     return out
@@ -1984,6 +2016,10 @@ def diagnose(cfg, emb=None, vis=None, tools=None, tools_error=None, services=(),
 def core_services(cfg, emb, vis):
     ports = [int(cfg['brain_port']), int(cfg['chat_port'])]
     texts = f'http://127.0.0.1:{messengers_port(cfg)}'          # the Discord / Telegram service
+    try:
+        speech_idle_s = max(0, int(cfg.get('speech_idle_unload_s', 300)))
+    except (TypeError, ValueError):
+        speech_idle_s = 300
     env = dict(PYTHONIOENCODING='utf-8', PYTHONUNBUFFERED='1',
                HANE_HOST='127.0.0.1', HANE_PORT=str(ports[0]),
                AMIKA_CHAT_URL=f'http://localhost:{ports[1]}',
@@ -1992,6 +2028,8 @@ def core_services(cfg, emb, vis):
                YUMEHA_HOST='127.0.0.1', YUMEHA_PORT=str(ports[1]),
                YUMEHA_MODEL=str(ROOT / 'speech/models'), YUMEHA_DEVICE=cfg['speech_device'],
                AMIKA_TTS_URL=cfg['tts_url'], AMIKA_TTS_CHARACTER=cfg['tts_character'],
+               AMIKA_SPEECH_IDLE_UNLOAD_S=str(speech_idle_s),
+               AMIKA_SETTINGS_PATH=str(ROOT / 'settings.json'),
                AMIKA_MESSENGERS_PORT=str(messengers_port(cfg)), AMIKA_MESSENGERS_URL=texts,
                AMIKA_PET_PYTHON=sys.executable)     # the Use page's "Desktop pet" button: the Python of --pet
     if emb:
@@ -2009,12 +2047,19 @@ def core_services(cfg, emb, vis):
                        health=f'http://127.0.0.1:{ports[0]}/api/evo/health', expect_app=True, timeout=90, kind='core',
                        url=f'http://127.0.0.1:{ports[0]}'))
     if vis:
-        out.append(Service('vision', [vis['python'], '-u', str(ROOT / 'vision/vlm_service.py'),
-                                      '--port', str(int(vis['port'])), '--model', vis['model'],
-                                      '--feed-url', f"ws://127.0.0.1:{ports[1]}/ws/vlm_feed",
-                                      '--max-tokens', str(int(vis.get('max_tokens', 60))),
-                                      '--max-dps', str(float(vis.get('max_dps', 1.0))),
-                                      '--device', vis.get('device', 'cuda')],
+        vis_cmd = [vis['python'], '-u', str(ROOT / 'vision/vlm_service.py'),
+                   '--port', str(int(vis['port'])), '--model', vis['model'],
+                   '--feed-url', f"ws://127.0.0.1:{ports[1]}/ws/vlm_feed",
+                   '--max-tokens', str(int(vis.get('max_tokens', 60))),
+                   '--max-dps', str(float(vis.get('max_dps', 1.0))),
+                   '--device', vis.get('device', 'cuda')]
+        vis_cmd.append('--no-lazy' if vis.get('lazy') is False else '--lazy')
+        try:
+            vis_idle_s = max(0, int(vis.get('idle_unload_s', 300)))
+        except (TypeError, ValueError):
+            vis_idle_s = 300
+        vis_cmd.extend(['--idle-unload-s', str(vis_idle_s)])
+        out.append(Service('vision', vis_cmd,
                            cwd=ROOT / 'vision', env=env, health=f"http://127.0.0.1:{int(vis['port'])}/api/health", expect_ok=True,
                            timeout=int(vis.get('load_timeout_s', 300)), kind='core', url=f"http://127.0.0.1:{int(vis['port'])}"))
     out.append(Service('speech', [cfg['speech_python'], '-u', str(ROOT / 'speech/api.py')], cwd=ROOT / 'speech', env=env,
@@ -2124,7 +2169,8 @@ def main():
         procs = list_processes()
         state['grace'] = grace_cleanup(procs)
         state['phase'] = 'pre-flight…'
-        procs = list_processes()
+        if state['grace']:
+            procs = list_processes()
         report = preflight(cfg, emb, vis, tools, tools_error, services, agents, procs, held_iot=held_iot,
                            port_moves=port_moves)
         pet = None
@@ -2151,17 +2197,23 @@ def main():
             for svc in everything:
                 svc.poll()
 
-        # services and agents first, in parallel, so the brain finds its helpers already up
-        for svc in services + agents:
-            state['phase'] = f'starting {svc.name}…'
-            if svc.after:
-                dep = next((s for s in services if s.name == svc.after), None)
-                if dep is not None and dep.state == 'starting':
-                    dep.wait_up(tick=tick)
+        def start_and_watch(svc):
             svc.start()
             if svc.state == 'starting':
                 watchers.append(LogWatch(svc))
                 watchers[-1].start()
+
+        # Start all independent services, agents, and core components concurrently for minimal wall-clock boot.
+        deferred = []
+        state['phase'] = 'starting services & core…'
+        for svc in services + agents:
+            if svc.after:
+                deferred.append(svc)
+                continue
+            start_and_watch(svc)
+        for svc in cores:
+            start_and_watch(svc)
+
         def explain():
             """Each core row that is not up says why; an up brain that cannot answer says that (item 33)."""
             for svc in cores:
@@ -2170,27 +2222,43 @@ def main():
                     svc.caveat = brain_caveat(report) if svc.state in ('up', 'external') else ''
             report.core_states(cores)
 
-        # the core, in order, each waiting for its health check — a failure is a red row, not a stop
-        for svc in cores:
-            state['phase'] = f'starting {svc.name}…'
-            svc.start()
-            if svc.state == 'starting':
-                watchers.append(LogWatch(svc))
-                watchers[-1].start()
-                svc.wait_up(tick=tick)
-            explain()
-        state['phase'] = 'waiting for services…'
-        deadline = time.monotonic() + 120
-        while time.monotonic() < deadline and any(s.state == 'starting' for s in services + agents):
+        speech_svc = next(s for s in cores if s.name == 'speech')
+        brain_svc = next(s for s in cores if s.name == 'brain')
+        page = PageOpener(url, speech_svc, enabled=not args.no_browser,
+                          opener=pet.open if pet else None)
+
+        # Wait until all core components have settled (up/external/failed/timeout), starting any `after` services
+        # as soon as their dependency comes up, and opening the UI as soon as speech + brain are ready.
+        state['phase'] = 'waiting for core…'
+        max_core_timeout = max((s.timeout for s in cores), default=90)
+        deadline = time.monotonic() + max_core_timeout
+        ui_opened = False
+        while time.monotonic() < deadline:
             tick()
-            time.sleep(0.4)
+            for svc in list(deferred):
+                dep = next((s for s in services if s.name == svc.after), None)
+                if dep is None or dep.state in ('up', 'external', 'failed', 'exited', 'timeout'):
+                    deferred.remove(svc)
+                    start_and_watch(svc)
+            if not ui_opened and speech_svc.state in ('up', 'external') and brain_svc.state in ('up', 'external'):
+                report.resolve(everything)
+                explain()
+                report.save()
+                write_instance(everything)
+                page.check()
+                ui_opened = True
+            if not any(s.state == 'starting' for s in cores) and not deferred:
+                break
+            time.sleep(0.15)
+        for svc in list(deferred):
+            deferred.remove(svc)
+            start_and_watch(svc)
         report.resolve(everything)       # "will be started" items that did start are green now, here and on the Setup page
         explain()
         report.save()
         write_instance(everything)
-        page = PageOpener(url, next(s for s in cores if s.name == 'speech'), enabled=not args.no_browser,
-                          opener=pet.open if pet else None)
-        page.check()
+        if not ui_opened:
+            page.check()
         state['phase'] = 'running'
         last_instance = time.monotonic()
         retried = set()

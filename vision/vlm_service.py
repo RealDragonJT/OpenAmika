@@ -54,15 +54,20 @@ MODELS = {
 # ---------------------------------------------------------------------------
 
 class SmallVLM:
-    def __init__(self, key: str, device: str = "cuda", max_tokens: int = 60):
+    def __init__(self, key: str, device: str = "cuda", max_tokens: int = 60, idle_unload_s: int = 300):
         self.key = key
         self.repo, self.family = MODELS[key]
         self.device = device
         self.max_tokens = max_tokens
+        self.idle_unload_s = max(0, int(idle_unload_s))
         self._model = None
         self._processor = None
         self._cached_prompt: Optional[str] = None
         self._cached_text: Optional[str] = None
+        self._loading = False
+        self._last_used = 0.0
+        self._load_lock = threading.Lock()
+        self._preprocess_lock = threading.Lock()
         self.inference_lock = threading.RLock()
 
     @staticmethod
@@ -74,6 +79,16 @@ class SmallVLM:
         hub = os.environ.get("HF_HUB_CACHE") or str(Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub")
         snapshots = Path(hub) / ("models--" + repo.replace("/", "--")) / "snapshots"
         return any((p / "config.json").is_file() for p in snapshots.glob("*")) if snapshots.is_dir() else False
+
+    def _pick_dtype(self, torch):
+        if str(self.device).startswith("cuda") and torch.cuda.is_available():
+            try:
+                dev_idx = torch.device(self.device).index or 0
+                major, _ = torch.cuda.get_device_capability(dev_idx)
+                return torch.bfloat16 if major >= 8 else torch.float16
+            except Exception:
+                return torch.bfloat16
+        return torch.bfloat16 if self.device != "cpu" else torch.float32
 
     def load(self):
         import os
@@ -88,15 +103,32 @@ class SmallVLM:
             os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
         from transformers import AutoProcessor, AutoModelForImageTextToText
 
+        dtype = self._pick_dtype(torch)
         kwargs = {}
         if self.family == "qwen":
             # same small pixel budget as the original service — keeps latency low
             kwargs = {"min_pixels": 28 * 28 * 4, "max_pixels": 28 * 28 * 128}
+        elif self.family == "smol":
+            kwargs = {"size": {"longest_edge": 1024}}
+
+        def _load_model(local_only: bool):
+            # Direct-to-device streaming load avoids a 4.3–9 GB CPU RAM / Windows commit spike.
+            model_kwargs = {"dtype": dtype, "low_cpu_mem_usage": True}
+            if local_only:
+                model_kwargs["local_files_only"] = True
+            if str(self.device).startswith("cuda") and torch.cuda.is_available():
+                try:
+                    return AutoModelForImageTextToText.from_pretrained(
+                        self.repo, device_map={"": self.device}, **model_kwargs
+                    )
+                except Exception:
+                    pass
+            m = AutoModelForImageTextToText.from_pretrained(self.repo, **model_kwargs)
+            return m.to(self.device)
+
         try:
             self._processor = AutoProcessor.from_pretrained(self.repo, local_files_only=cached, **kwargs)
-            self._model = AutoModelForImageTextToText.from_pretrained(
-                self.repo, dtype=torch.bfloat16, local_files_only=cached
-            )
+            self._model = _load_model(local_only=cached)
         except Exception as error:
             if not cached:
                 raise
@@ -110,20 +142,81 @@ class SmallVLM:
             except Exception:
                 pass
             self._processor = AutoProcessor.from_pretrained(self.repo, **kwargs)
-            self._model = AutoModelForImageTextToText.from_pretrained(self.repo, dtype=torch.bfloat16)
-        self._model = self._model.to(self.device)
+            self._model = _load_model(local_only=False)
         self._model.eval()
-
-    def unload(self):
-        import torch
-        self._model = self._processor = None
-        self._cached_prompt = self._cached_text = None
+        self._last_used = time.monotonic()
         gc.collect()
-        torch.cuda.empty_cache()
+        if str(self.device).startswith("cuda") and torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        self._trim_working_set()
+
+    @staticmethod
+    def _trim_working_set():
+        import os
+        if os.name == "nt":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                k32.GetCurrentProcess.restype = ctypes.c_void_p
+                psapi = ctypes.windll.psapi
+                psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+                psapi.EmptyWorkingSet.restype = ctypes.c_bool
+                psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+            except Exception:
+                pass
+
+    def ensure_loaded(self):
+        if self._model is not None:
+            self._last_used = time.monotonic()
+            return
+        with self._load_lock:
+            if self._model is not None:
+                self._last_used = time.monotonic()
+                return
+            self._loading = True
+            t0 = time.perf_counter()
+            print(f"[vlm] lazy-loading {self.repo} …", flush=True)
+            try:
+                self.load()
+                print(f"[vlm] model ready in {time.perf_counter() - t0:.1f}s", flush=True)
+            finally:
+                self._loading = False
+
+    def unload(self) -> bool:
+        with self._load_lock:
+            if self._model is None:
+                return False
+            with self.inference_lock, self._preprocess_lock:
+                self._model = None
+                self._processor = None
+                self._cached_prompt = None
+                self._cached_text = None
+                gc.collect()
+                try:
+                    import torch
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                self._trim_working_set()
+                print("[vlm] unloaded from GPU/RAM after idle", flush=True)
+                return True
+
+    def maybe_unload_if_idle(self) -> bool:
+        timeout = self.idle_unload_s
+        if timeout <= 0 or self._model is None or self._loading:
+            return False
+        if self._last_used and (time.monotonic() - self._last_used) >= timeout:
+            return self.unload()
+        return False
 
     @property
     def is_loaded(self) -> bool:
         return self._model is not None
+
+    @property
+    def is_loading(self) -> bool:
+        return self._loading
 
     def _template(self, prompt: str) -> str:
         if self._cached_prompt != prompt:
@@ -138,23 +231,35 @@ class SmallVLM:
         return self._cached_text
 
     def preprocess(self, image, prompt: str) -> Any:
-        with self.inference_lock:
+        self.ensure_loaded()
+        with self._preprocess_lock:
+            if self._processor is None:
+                raise RuntimeError("Vision processor unloaded")
             return self._processor(
                 text=[self._template(prompt)], images=[image], return_tensors="pt"
             )
 
     def generate(self, inputs: Any) -> str:
         import torch
-        inputs = inputs.to(self.device)
-        input_len = inputs.input_ids.shape[1]
-        with torch.inference_mode():
-            out = self._model.generate(
-                **inputs, max_new_tokens=self.max_tokens, do_sample=False
-            )
-        text = self._processor.decode(out[0, input_len:], skip_special_tokens=True).strip()
-        if "Assistant:" in text:                       # SmolVLM chat-template artifact
-            text = text.split("Assistant:")[-1].strip()
-        return text
+        self.ensure_loaded()
+        self._last_used = time.monotonic()
+        gpu_inputs = inputs.to(self.device)
+        out = None
+        try:
+            input_len = gpu_inputs.input_ids.shape[1]
+            with torch.inference_mode():
+                out = self._model.generate(
+                    **gpu_inputs, max_new_tokens=self.max_tokens, do_sample=False
+                )
+            text = self._processor.decode(out[0, input_len:], skip_special_tokens=True).strip()
+            if "Assistant:" in text:                       # SmolVLM chat-template artifact
+                text = text.split("Assistant:")[-1].strip()
+            self._last_used = time.monotonic()
+            return text
+        finally:
+            del gpu_inputs
+            if out is not None:
+                del out
 
 
 # ---------------------------------------------------------------------------
@@ -202,7 +307,9 @@ class FeedSubscriber:
         self._running = False
         self._thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
+        self._cond = threading.Condition(self._lock)
         self._latest_rgb = None
+        self._frame_seq = 0
 
     def start(self):
         self._running = True
@@ -211,10 +318,19 @@ class FeedSubscriber:
 
     def stop(self):
         self._running = False
+        with self._cond:
+            self._cond.notify_all()
 
     def get_frame_np(self):
         with self._lock:
             return self._latest_rgb
+
+    def wait_frame(self, last_seq: int, timeout: float = 1.0):
+        """Block with 0% CPU until a newer frame arrives (or timeout)."""
+        with self._cond:
+            if self._frame_seq == last_seq and self._running:
+                self._cond.wait(timeout=timeout)
+            return self._latest_rgb, self._frame_seq
 
     def _main(self):
         import cv2
@@ -263,11 +379,16 @@ class FeedSubscriber:
                         scale = min(self._width / w, self._height / h)
                         rgb = cv2.resize(rgb, (max(1, int(w * scale)), max(1, int(h * scale))),
                                          interpolation=cv2.INTER_AREA)
-                    with self._lock:
+                    with self._cond:
                         self._latest_rgb = rgb
+                        self._frame_seq += 1
+                        self._cond.notify_all()
                     self._state.frames_seen += 1
             finally:
                 self._state.feed_connected = False
+                with self._cond:
+                    self._latest_rgb = None
+                    self._cond.notify_all()
                 try:
                     ws.close()
                 except Exception:
@@ -295,6 +416,15 @@ class InferenceLoop:
         self._state.running = True
         threading.Thread(target=self._preprocess_loop, daemon=True).start()
         threading.Thread(target=self._generate_loop, daemon=True).start()
+        threading.Thread(target=self._idle_watchdog_loop, daemon=True).start()
+
+    def _idle_watchdog_loop(self):
+        while self._state.running:
+            time.sleep(10.0)
+            try:
+                self._model.maybe_unload_if_idle()
+            except Exception as exc:
+                print(f"[vlm] idle unload error: {exc}", flush=True)
 
     def _signature(self, rgb):
         import cv2
@@ -310,21 +440,34 @@ class InferenceLoop:
 
     def _preprocess_loop(self):
         from PIL import Image
+        last_seq = 0
+        next_allowed = 0.0
         while self._state.running:
-            rgb = self._feed.get_frame_np()
-            if rgb is None:
-                time.sleep(0.05)
+            rgb, seq = self._feed.wait_frame(last_seq, timeout=1.0)
+            if rgb is None or seq == last_seq:
                 continue
+            last_seq = seq
+            if self.max_dps > 0:
+                now = time.perf_counter()
+                if next_allowed > now:
+                    time.sleep(min(next_allowed - now, 1.0))
+                    # Re-grab freshest frame after pacing wait so we never process a stale one
+                    rgb = self._feed.get_frame_np()
+                    if rgb is None:
+                        continue
             sig = self._signature(rgb)
             if not self._frame_new(sig):
-                time.sleep(0.05)
                 continue
             prompt = self._state.get_prompt(self._prompt)
             try:
                 inputs = self._model.preprocess(Image.fromarray(rgb), prompt)
-            except Exception:
+            except Exception as exc:
+                print(f"[vlm] preprocess failed: {exc}", flush=True)
+                time.sleep(0.5)
                 continue
             self._last_sig = sig.copy()
+            if self.max_dps > 0:
+                next_allowed = time.perf_counter() + (1.0 / self.max_dps)
             if self._queue.full():
                 try:
                     self._queue.get_nowait()
@@ -333,10 +476,9 @@ class InferenceLoop:
             self._queue.put(inputs)
 
     def _generate_loop(self):
-        next_allowed = 0.0
         while self._state.running:
             try:
-                inputs = self._queue.get(timeout=0.05)
+                inputs = self._queue.get(timeout=0.5)
             except queue.Empty:
                 continue
             try:
@@ -345,13 +487,6 @@ class InferenceLoop:
                 self._state.push(description)
             except Exception as exc:
                 print(f"[vlm] generate failed: {exc}", flush=True)
-            if self.max_dps > 0:
-                min_interval = 1.0 / self.max_dps
-                now = time.perf_counter()
-                if next_allowed > now:
-                    time.sleep(next_allowed - now)
-                    now = time.perf_counter()
-                next_allowed = now + min_interval
 
 
 # ---------------------------------------------------------------------------
@@ -385,6 +520,10 @@ def main():
     parser.add_argument("--change-threshold", type=float, default=5.0,
                         help="mean abs diff on a 64x48 gray signature; below = skip")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--lazy", action=argparse.BooleanOptionalAction, default=True,
+                        help="defer loading VLM weights until first camera frame or /api/analyze (default: true)")
+    parser.add_argument("--idle-unload-s", type=int, default=300,
+                        help="unload VLM from GPU/RAM after N idle seconds (0 disables; default: 300)")
     parser.add_argument("--check", action="store_true", help="verify imports only")
     parser.add_argument("--download", action="store_true",
                         help="download the model into the Hugging Face cache and check that its processor loads, then exit")
@@ -404,15 +543,20 @@ def main():
         return
 
     import uvicorn
-    from fastapi import FastAPI
+    from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse
 
     state = State()
-    model = SmallVLM(args.model, device=args.device, max_tokens=args.max_tokens)
-    print(f"[vlm] loading {model.repo} …", flush=True)
-    t0 = time.time()
-    model.load()
-    print(f"[vlm] model ready in {time.time() - t0:.1f}s", flush=True)
+    model = SmallVLM(args.model, device=args.device, max_tokens=args.max_tokens,
+                     idle_unload_s=args.idle_unload_s)
+    if not args.lazy:
+        print(f"[vlm] loading {model.repo} …", flush=True)
+        t0 = time.time()
+        model.load()
+        print(f"[vlm] model ready in {time.time() - t0:.1f}s", flush=True)
+    else:
+        print(f"[vlm] ready (lazy mode: {model.repo} loads on first camera frame or /api/analyze; "
+              f"idle unload {model.idle_unload_s}s)", flush=True)
 
     feed = FeedSubscriber(state, args.feed_url)
     feed.start()
@@ -430,15 +574,43 @@ def main():
 
     @app.get("/api/health")
     def api_health():
+        if model.is_loaded:
+            st = "ok"
+        elif model.is_loading:
+            st = "loading"
+        elif args.lazy:
+            st = "idle"
+        else:
+            st = "loading"
         return JSONResponse({
-            "ok": model.is_loaded,
-            "status": "ok" if model.is_loaded else "loading",
+            "ok": bool(model.is_loaded or args.lazy),
+            "status": st,
             "model": args.model,
             "model_loaded": model.is_loaded,
+            "lazy": bool(args.lazy),
+            "idle_unload_s": model.idle_unload_s,
             "running": state.running,
             "feed_connected": state.feed_connected,
             "frames_seen": state.frames_seen,
         })
+
+    @app.post("/api/config")
+    async def api_config(request: Request):
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "invalid JSON"}, status_code=400)
+        if isinstance(body, dict) and "idle_unload_s" in body:
+            try:
+                model.idle_unload_s = max(0, int(body["idle_unload_s"]))
+            except (TypeError, ValueError):
+                return JSONResponse({"ok": False, "error": "idle_unload_s must be an integer"}, status_code=400)
+        return JSONResponse({"ok": True, "idle_unload_s": model.idle_unload_s, "model_loaded": model.is_loaded})
+
+    @app.post("/api/unload")
+    def api_unload():
+        unloaded = model.unload()
+        return JSONResponse({"ok": True, "unloaded": unloaded, "model_loaded": model.is_loaded})
 
     uvicorn.run(app, host="127.0.0.1", port=args.port, log_level="warning")
 

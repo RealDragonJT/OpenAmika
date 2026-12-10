@@ -187,8 +187,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                     help=f"speaking rate, {SPEED_RANGE[0]}-{SPEED_RANGE[1]} (applied inside the SoVITS decoder)")
     ap.add_argument("--fragment-interval", type=float, default=0.25,
                     help="pause between sentences (fragments), seconds")
-    ap.add_argument("--batch-size", type=int, default=4,
-                    help="fragments (sentences) the GPT stage decodes at once (default: 4; each slot holds ~50 MB of "
+    ap.add_argument("--batch-size", type=int, default=1,
+                    help="fragments (sentences) the GPT stage decodes at once (default: 1; each extra slot holds ~50 MB of "
                          "VRAM)")
     ap.add_argument("--seed", type=int, default=-1)
     ap.add_argument("--ref-max-s", type=float, default=DEFAULT_REF_MAX_S,
@@ -205,6 +205,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
                     help="at most this many extra takes of a run that came out too short (default: 2)")
     ap.add_argument("--no-cuda-graph", action="store_true", help="disable upstream's CUDA-graph AR acceleration")
     ap.add_argument("--no-warmup", action="store_true")
+    ap.add_argument("--full-warmup", action="store_true",
+                    help="run full 4-sentence multi-language warmup at startup (slower boot; default runs 1 short warmup)")
+    ap.add_argument("--idle-unload-s", type=int, default=0,
+                    help="unload TTS weights from GPU/RAM after N idle seconds (0 disables; default: 0)")
     ap.add_argument("--cors", action="store_true", help="allow browser pages from any origin (local testing)")
     ap.add_argument("--verbose", action="store_true", help="show upstream GPT-SoVITS console output")
     args = ap.parse_args(argv)
@@ -930,6 +934,8 @@ class VoiceEngine:
         self.speed_ffmpeg = False       # upstream changes speed through the ffmpeg CLI (not at the pinned commit)
         self.tts = None
         self.speaker: Optional[Speaker] = None
+        self._last_character: Optional[str] = args.character
+        self._upstream_ready = False
         self.device = "cpu"
         self.half = False
         self.model_version = "?"
@@ -1000,11 +1006,69 @@ class VoiceEngine:
         sp = self.speakers.get(character) if character else next(iter(self.speakers.values()))
         if sp is None:
             raise UnknownCharacter(f"unknown character {character!r}; have {sorted(self.speakers)}")
+        self._last_character = sp.id
+        self._upstream_ready = True
         self._load_speaker(sp)
         self.load_s = time.perf_counter() - t0
         LOG.info("model ready in %.1f s: speaker %s (%s), GPT-SoVITS %s, %d emotion clips, audio loader %s, %s",
                  self.load_s, sp.id, self.model_version, upstream_commit(self.args.gpt_sovits_dir)[:10],
                  len(sp.emotions), self.notes.get("audio_loader"), self.notes.get("jieba"))
+
+    @staticmethod
+    def _trim_working_set() -> None:
+        if os.name == "nt":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                k32.GetCurrentProcess.restype = ctypes.c_void_p
+                psapi = ctypes.windll.psapi
+                psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+                psapi.EmptyWorkingSet.restype = ctypes.c_bool
+                psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+            except Exception:
+                pass
+
+    def unload(self) -> bool:
+        """Unload GPU/RAM TTS weights while keeping Python, torch, and upstream imports warm for fast reload."""
+        if self.tts is None:
+            return False
+        gc.unfreeze()
+        self.tts = None
+        self.speaker = None
+        self._prompts.clear()
+        self._refs.clear()
+        self._prompt_template = {}
+        self.state = "unloaded"
+        gc.collect()
+        torch = sys.modules.get("torch")
+        if torch is not None and self.device.startswith("cuda") and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        self._trim_working_set()
+        LOG.info("unloaded voice models from GPU/RAM after idle")
+        return True
+
+    def reload_if_unloaded(self, character: Optional[str] = None) -> None:
+        """Fast reload after idle unload: skips Python/torch/GPT-SoVITS imports and 4-lang warmup."""
+        if self.tts is not None and self.state == "ready":
+            return
+        t0 = time.perf_counter()
+        self.state = "loading"
+        if not self._upstream_ready:
+            self.load(character or self._last_character)
+        else:
+            cid = character or self._last_character
+            sp = self.speakers.get(cid) if cid else next(iter(self.speakers.values()))
+            if sp is None:
+                raise UnknownCharacter(f"unknown character {cid!r}; have {sorted(self.speakers)}")
+            self._last_character = sp.id
+            self._load_speaker(sp)
+        self.freeze_heap()
+        self._trim_working_set()
+        self.state = "ready"
+        LOG.info("reloaded voice model in %.2f s", time.perf_counter() - t0)
 
     def _load_speaker(self, sp: Speaker) -> None:
         gc.unfreeze()                  # let the previous speaker's objects be collected
@@ -1047,6 +1111,14 @@ class VoiceEngine:
         self.speaker = sp
         self._prompts.clear()
         self._refs.clear()
+        gc.collect()
+        torch = sys.modules.get("torch")
+        if torch is not None and self.device.startswith("cuda") and torch.cuda.is_available():
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+        self._trim_working_set()
         LOG.info("loaded speaker %s in %.1f s (%s)", sp.id, time.perf_counter() - t0, self.model_version)
 
     def _audio_postprocess(self, audio, sr, batch_index_list=None, speed_factor=1.0, split_bucket=True,
@@ -1313,16 +1385,18 @@ class VoiceEngine:
 
     def warmup(self) -> None:
         t0 = time.perf_counter()
-        # OpenAmika asks for English, Chinese and Japanese sentence by sentence; the last line is English with kana,
-        # which goes through upstream's language splitter. Each front-end is loaded now rather than in the first such
-        # request (on the first start after an install the Japanese front-end also builds its user dictionary, about
-        # 1 s, unless setup_tts.py already did).
-        lines = [("Hello! I'm awake now. It's so nice to see you.", "en"), ("你好呀，我准备好了。", "zh"),
-                 ("おかえりなさい。今日もおつかれさま。", "ja"), ("Welcome home! アミカ missed you.", "en")]
+        if self.args.full_warmup:
+            lines = [("Hello! I'm awake now. It's so nice to see you.", "en"), ("你好呀，我准备好了。", "zh"),
+                     ("おかえりなさい。今日もおつかれさま。", "ja"), ("Welcome home! アミカ missed you.", "en")]
+        else:
+            # One short line compiles CUDA graphs and warms the acoustic path in ~2 s instead of ~13–14 s;
+            # other language front-ends initialize lazily on first sentence of that language.
+            lines = [("Hi!", "en")]
         for text, lang in lines:
             r = self.synth(text, DEFAULT_TAG, lang)
             LOG.info("warm-up %s: %.2f s audio in %.2f s", r["lang"], len(r["pcm"]) / r["sr"], r["synth_s"])
         self.freeze_heap()
+        self._trim_working_set()
         self.warmup_s = time.perf_counter() - t0
 
     def vram(self) -> dict:
@@ -1404,9 +1478,49 @@ class Server:
         self.job_lock = asyncio.Lock()   # one request at a time, so a request's sentences stay together
         self.pending = 0
         self.started = time.time()
+        self.last_activity = time.monotonic()
+        self.idle_unload_s = max(0, int(getattr(args, "idle_unload_s", 0)))
+        self._reload_lock = asyncio.Lock()
         self.sio = None
         self._tasks: set[asyncio.Task] = set()
         self.clients: set[str] = set()   # connected Socket.IO sids; work for a client that left is dropped
+
+    async def _ensure_loaded(self, character: Optional[str] = None) -> None:
+        self.last_activity = time.monotonic()
+        if self.engine.state == "ready":
+            return
+        if self.engine.state in ("starting", "loading", "warming"):
+            await self._wait_ready()
+            if self.engine.state == "ready":
+                return
+        if self.engine.state == "unloaded":
+            async with self._reload_lock:
+                if self.engine.state == "unloaded":
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(self.pool, self.engine.reload_if_unloaded, character)
+                    self.last_activity = time.monotonic()
+                elif self.engine.state in ("starting", "loading", "warming"):
+                    await self._wait_ready()
+        if self.engine.state != "ready":
+            raise RuntimeError(f"voice engine unavailable: {self.engine.error or self.engine.state}")
+
+    async def _idle_watchdog(self) -> None:
+        while True:
+            await asyncio.sleep(10.0)
+            try:
+                if (self.idle_unload_s > 0 and self.engine.state == "ready"
+                        and self.pending == 0 and not self.job_lock.locked()
+                        and (time.monotonic() - self.last_activity) >= self.idle_unload_s):
+                    async with self.job_lock:
+                        if (self.idle_unload_s > 0 and self.engine.state == "ready"
+                                and self.pending == 0
+                                and (time.monotonic() - self.last_activity) >= self.idle_unload_s):
+                            loop = asyncio.get_running_loop()
+                            await loop.run_in_executor(self.pool, self.engine.unload)
+            except asyncio.CancelledError:
+                return
+            except Exception as ex:  # noqa: BLE001
+                LOG.warning("idle watchdog error: %s", ex)
 
     # ---- worker-thread side ----
     def _render(self, job: Job, piece: list[Segment]) -> dict:
@@ -1456,21 +1570,26 @@ class Server:
             return
         pieces = job.pieces()
         self.pending += 1
+        self.last_activity = time.monotonic()
         await self.sio.emit("task_queued", {"task_id": job.task_id, "turn_id": job.turn_id,
                                             "sentence_count": len(pieces), "queue_position": self.pending - 1},
                             to=sid)
         try:
             if self.engine.state != "ready":
-                await self._wait_ready()
+                await self._ensure_loaded(job.character_id)
             # Without the lock, two sentence-mode requests would alternate sentence by sentence on the one
             # worker (and reload the model every sentence if they asked for different speakers).
             async with self.job_lock:
+                if self.engine.state != "ready":
+                    await self._ensure_loaded(job.character_id)
                 for i, piece in enumerate(pieces):
                     if sid not in self.clients:   # it disconnected (a client gives up after its timeout)
                         LOG.info("task %s: the client disconnected; %d of %d piece%s not synthesized",
                                  job.task_id[:8], len(pieces) - i, len(pieces), "s" if len(pieces) > 1 else "")
                         return
+                    self.last_activity = time.monotonic()
                     r = await loop.run_in_executor(self.pool, self._render, job, piece)
+                    self.last_activity = time.monotonic()
                     await self._send_audio(sid, job, r, i == len(pieces) - 1)
         except Exception as e:  # noqa: BLE001
             LOG.warning("task %s failed: %s: %s", job.task_id[:8], type(e).__name__, e)
@@ -1524,11 +1643,13 @@ class Server:
 
     def health(self) -> dict:
         e = self.engine
-        return {"ok": e.state == "ready", "status": e.state, "error": e.error, "server": SERVER_NAME,
+        return {"ok": e.state in ("ready", "unloaded"), "loaded": e.state == "ready",
+                "status": e.state, "error": e.error, "server": SERVER_NAME,
                 "version": SERVER_VERSION, "gpt_sovits_commit": upstream_commit(self.args.gpt_sovits_dir.resolve()),
                 "device": e.device, "gpu": e.gpu, "half": e.half, "model_version": e.model_version,
-                "character": e.speaker.id if e.speaker else None, "load_s": round(e.load_s, 2),
+                "character": e.speaker.id if e.speaker else e._last_character, "load_s": round(e.load_s, 2),
                 "warmup_s": round(e.warmup_s, 2), "uptime_s": round(time.time() - self.started),
+                "idle_unload_s": self.idle_unload_s,
                 "requests": e.requests, "pending": self.pending, "ffmpeg": self.ffmpeg, "opus": self.opus_ok,
                 "speed_needs_ffmpeg": e.speed_ffmpeg, "text_split": self.args.text_split,
                 "batch_size": self.args.batch_size, "trim_silence": self.args.trim_silence,
@@ -1584,7 +1705,7 @@ class Server:
 
         async def ping(_req: web.Request) -> web.Response:
             st = self.engine.state
-            if st == "ready":
+            if st in ("ready", "unloaded"):
                 return web.Response(text="ok")
             return web.Response(status=503 if st != "error" else 500, text=st if st != "error" else f"error: {self.engine.error}")
 
@@ -1594,8 +1715,38 @@ class Server:
         async def health(_req: web.Request) -> web.Response:
             return web.json_response(self.health())
 
+        async def api_warmup(_req: web.Request) -> web.Response:
+            self.last_activity = time.monotonic()
+            if self.engine.state == "unloaded":
+                task = asyncio.create_task(self._ensure_loaded())
+                self._tasks.add(task)
+                task.add_done_callback(self._tasks.discard)
+                return web.json_response({"ok": True, "status": "loading"})
+            return web.json_response({"ok": True, "status": self.engine.state})
+
+        async def api_unload(_req: web.Request) -> web.Response:
+            async with self.job_lock:
+                if self.pending > 0:
+                    return web.json_response({"ok": False, "error": "busy"}, status=409)
+                loop = asyncio.get_running_loop()
+                unloaded = await loop.run_in_executor(self.pool, self.engine.unload)
+                return web.json_response({"ok": True, "unloaded": unloaded, "status": self.engine.state})
+
+        async def api_config(req: web.Request) -> web.Response:
+            try:
+                body = await req.json()
+            except Exception:
+                return web.json_response({"ok": False, "error": "invalid JSON"}, status=400)
+            if isinstance(body, dict) and "idle_unload_s" in body:
+                try:
+                    self.idle_unload_s = max(0, int(body["idle_unload_s"]))
+                except (TypeError, ValueError):
+                    return web.json_response({"ok": False, "error": "idle_unload_s must be an integer"}, status=400)
+            return web.json_response({"ok": True, "idle_unload_s": self.idle_unload_s, "status": self.engine.state})
+
         async def index(_req: web.Request) -> web.Response:
             return web.Response(text=f"{SERVER_NAME} {SERVER_VERSION}: GET /ping, /api/characters, /api/health; "
+                                     "POST /api/warmup, /api/unload, /api/config; "
                                      "Socket.IO event tts_request_gateway\n")
 
         app = web.Application()
@@ -1603,6 +1754,9 @@ class Server:
         app.router.add_get("/ping", ping)
         app.router.add_get("/api/characters", characters)
         app.router.add_get("/api/health", health)
+        app.router.add_post("/api/warmup", api_warmup)
+        app.router.add_post("/api/unload", api_unload)
+        app.router.add_post("/api/config", api_config)
         app.router.add_get("/", index)
         runner = web.AppRunner(app, access_log=None, shutdown_timeout=0.5)
         await runner.setup()
@@ -1614,13 +1768,16 @@ class Server:
             return 1
         LOG.info("%s %s listening on http://%s:%d (speakers: %s)", SERVER_NAME, SERVER_VERSION, self.args.host,
                  self.args.port, ", ".join(self.speakers))
+        watchdog = asyncio.create_task(self._idle_watchdog())
         try:
             await asyncio.get_running_loop().run_in_executor(self.pool, self._startup)
             if self.engine.state != "ready":
                 return 1
+            self.last_activity = time.monotonic()
             while True:
                 await asyncio.sleep(3600)
         finally:   # also on Ctrl-C, which cancels this coroutine
+            watchdog.cancel()
             await self._close(runner)
 
     async def _close(self, runner: Any) -> None:

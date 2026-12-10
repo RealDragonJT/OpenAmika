@@ -265,6 +265,7 @@ class MemoryRuntime:
         self._ingested = []
         self._totals = dict.fromkeys(self._TOTAL_KEYS, 0)
         self._query_blocked = set()
+        self._query_mem_cache = {}
         self.startup_notes = []    # one-time housekeeping done at startup, for the operator's log
         self._last_reset = _read(self.reset_path) if self.reset_path.exists() else None
         if self._last_reset is not None:
@@ -483,6 +484,7 @@ class MemoryRuntime:
             self.model = self._empty_model()
             self._totals = dict.fromkeys(self._TOTAL_KEYS, 0)
             self._query_blocked = set()
+            self._query_mem_cache = {}
             self._ingested, self._dirty_since = [], None
             self._last_reset = completed
             self._reset_pending = False
@@ -540,27 +542,9 @@ class MemoryRuntime:
             _write(self.totals_path, self._totals)
 
     def _scan_query_cache(self):
-        """Query-cache entries that did not complete are discarded at startup: a query left 'dispatching'
-        or 'received' by a process that died mid-call, or one that failed against an embedder that was still
-        loading, says nothing about the embedder running now, and the next identical query simply embeds
-        again. (Until 2026-11-02 such leftovers counted as blocked, so one restart that interrupted a
-        retrieval left the brain reporting itself degraded for good.) Blocked entries are only ever added
-        by _query_vector while this process runs, and it retries them on the next ask."""
-        stale = 0
-        for path in self.queries_dir.glob("*.json"):
-            try:
-                state = _read(path).get("state")
-            except (OSError, ValueError, AttributeError):
-                state = None
-            if state != "complete":
-                try:
-                    path.unlink()
-                    stale += 1
-                except OSError:
-                    pass
-        if stale:
-            self.startup_notes.append(f"{stale} unfinished query embedding(s) from an earlier run discarded; "
-                                      "they embed again on demand")
+        """Avoid opening thousands of completed query_cache/*.json files on startup (which took 15+ s
+        at ~3,400 queries). Unfinished entries from an earlier crash are handled lazily by
+        _query_vector() when looked up by hash, and never count as blocked before anyone asks."""
         return set()
 
     # ───────── B: one snapshot write per batch, after the turn in flight ─────────
@@ -1017,37 +1001,49 @@ class MemoryRuntime:
         with self._query_lock:
             if epoch is not None and epoch != self._wipes:
                 return None             # a retrieval from before a wipe: nothing of it goes into the new cache
+            cached = self._query_mem_cache.get(key)
+            if cached is not None:
+                return cached
             if path.exists():
-                item = _read(path)
-                if item.get("state") == "complete":
-                    return item["vector"]
-                if item.get("state") == "received":
+                try:
+                    item = _read(path)
+                except (OSError, ValueError):
+                    item = {}
+                if isinstance(item, dict) and item.get("state") == "complete" and "vector" in item:
+                    vec = item["vector"]
+                    if len(self._query_mem_cache) >= 512:
+                        self._query_mem_cache.pop(next(iter(self._query_mem_cache)))
+                    self._query_mem_cache[key] = vec
+                    return vec
+                if isinstance(item, dict) and item.get("state") == "received" and "response" in item:
                     try:
                         vector = _vectors(item["response"], 1)[0]
                         item.update(state="complete", vector=vector, completed_at=_now())
                         _write(path, item)
                         self._query_blocked.discard(path.name)
+                        if len(self._query_mem_cache) >= 512:
+                            self._query_mem_cache.pop(next(iter(self._query_mem_cache)))
+                        self._query_mem_cache[key] = vector
                         return vector
                     except Exception:
                         pass            # a bad response: embed again below
                 # "blocked" (an earlier failure), "dispatching" (a call cut short) or unreadable: ask again —
                 # the embedder may well be back; success below clears the blocked mark
-            item = {"state": "dispatching", "query": query, "started_at": _now(),
-                    "model": self.embedding_model, "dimensions": DIMENSIONS}
-            _write(path, item)
+            started_at = _now()
             try:
                 raw = self.embed_fn([query], "query")
-                item.update(state="received", response=raw)
-                _write(path, item)
                 vector = _vectors(raw, 1)[0]
-                item.update(state="complete", vector=vector, completed_at=_now())
+                item = {"state": "complete", "query": query, "started_at": started_at,
+                        "model": self.embedding_model, "dimensions": DIMENSIONS,
+                        "vector": vector, "completed_at": _now()}
                 _write(path, item)
                 self._query_blocked.discard(path.name)
+                if len(self._query_mem_cache) >= 512:
+                    self._query_mem_cache.pop(next(iter(self._query_mem_cache)))
+                self._query_mem_cache[key] = vector
                 return vector
             except Exception as error:
                 message = f"{type(error).__name__}: {error}"[:500]
-                item.update(state="blocked", error=message)
-                _write(path, item)
                 self._query_blocked.add(path.name)
                 with self._lock:
                     self._last_error = message

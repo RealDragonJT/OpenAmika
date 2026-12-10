@@ -1,9 +1,13 @@
 import os
 import re
+import gc
 import time
 import asyncio
 import logging
+import threading
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from io import BytesIO
 from enum import Enum
 from collections import deque
@@ -18,10 +22,8 @@ warnings.filterwarnings("ignore", message=".*ffmpeg.*")
 
 import json
 import aiohttp
-import torch
 import numpy as np
 import soundfile as sf
-import torchaudio
 import socketio
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException, WebSocket, WebSocketDisconnect, Request
 from fastapi.responses import HTMLResponse, FileResponse, JSONResponse, RedirectResponse
@@ -29,8 +31,6 @@ from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
 from typing_extensions import Annotated
 
-from model import SenseVoiceSmall
-from funasr.utils.postprocess_utils import rich_transcription_postprocess
 from sentence_splitter import StreamingSplitter
 from hane_parser import SurfaceSpeechExtractor, DeepSpeechExtractor
 import stt_carry
@@ -43,8 +43,6 @@ from avatar_cache import asset_response, model_response, versioned_reference
 import pet_window
 from mcp_access_log import install as install_oauth_access_filter
 install_oauth_access_filter("uvicorn.access")
-
-from silero_vad import load_silero_vad
 
 import sys
 logger = logging.getLogger("yumeha")
@@ -138,20 +136,322 @@ MODEL_DIR = os.getenv(
     "YUMEHA_MODEL",
     os.path.join(os.path.dirname(__file__), "models"),
 )
-
-logger.info(f"Loading the speech recognition model (SenseVoiceSmall) from {MODEL_DIR} on {DEVICE} ...")
-load_start = time.time()
-m, kwargs = SenseVoiceSmall.from_pretrained(model=MODEL_DIR, device=DEVICE)
-m.eval()
-load_elapsed = time.time() - load_start
-logger.info(f"Speech recognition model loaded in {load_elapsed:.2f}s")
-
-logger.info("Loading Silero VAD ...")
-_vad_load_start = time.time()
-vad_model = load_silero_vad()
-logger.info(f"Silero VAD loaded in {time.time() - _vad_load_start:.2f}s")
+SPEECH_IDLE_UNLOAD_S = max(0, int(os.getenv("AMIKA_SPEECH_IDLE_UNLOAD_S", "300")))
+SETTINGS_PATH = Path(os.getenv("AMIKA_SETTINGS_PATH", str(Path(__file__).resolve().parent.parent / "settings.json")))
 
 regex = r"<\|.*?\|>"
+
+
+class STTManager:
+    """Lazy-loading, FP16-accelerated, idle-unloading manager for SenseVoiceSmall + Silero VAD.
+
+    Deferring torch/funasr/modelscope imports out of module import time lets FastAPI bind
+    port 53000 in <1s. All GPU loads/inference/unloads run on a dedicated single-worker
+    executor so concurrent requests never race on the model or freeze the event loop."""
+
+    def __init__(self, model_dir: str, device: str, idle_unload_s: int = 300):
+        self.model_dir = model_dir
+        self.device = device
+        self.idle_unload_s = max(0, int(idle_unload_s))
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="amika-stt")
+        self._lock = threading.Lock()
+        self._torch = None
+        self._postprocess = None
+        self._model = None
+        self._kwargs = None
+        self._vad = None
+        self._resolved_device: Optional[str] = None
+        self._use_fp16 = False
+        self._last_used = 0.0
+        self._loading = False
+        self._prewarm_future = None
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    @property
+    def is_loading(self) -> bool:
+        return self._loading
+
+    def _import_torch(self):
+        if self._torch is None:
+            import torch
+            try:
+                torch.set_num_threads(1)
+            except Exception:
+                pass
+            try:
+                torch.backends.cudnn.benchmark = False
+            except Exception:
+                pass
+            self._torch = torch
+        return self._torch
+
+    def ensure_vad(self):
+        if self._vad is not None:
+            return self._vad
+        with self._lock:
+            if self._vad is not None:
+                return self._vad
+            self._import_torch()
+            from silero_vad import load_silero_vad
+            t0 = time.perf_counter()
+            try:
+                self._vad = load_silero_vad(onnx=True)
+                mode = "onnx"
+            except Exception:
+                self._vad = load_silero_vad()
+                mode = "jit"
+            logger.info(f"Silero VAD ({mode}) loaded in {time.perf_counter() - t0:.2f}s")
+            return self._vad
+
+    def vad_prob(self, frame: np.ndarray, sample_rate: int) -> float:
+        vad = self.ensure_vad()
+        torch = self._torch
+        with torch.inference_mode():
+            return float(vad(torch.from_numpy(frame), sample_rate).item())
+
+    def reset_vad(self) -> None:
+        vad = self._vad
+        if vad is not None:
+            vad.reset_states()
+
+    def ensure_stt(self):
+        if self._model is not None:
+            self._last_used = time.monotonic()
+            return self._model, self._kwargs
+        with self._lock:
+            if self._model is not None:
+                self._last_used = time.monotonic()
+                return self._model, self._kwargs
+            self._loading = True
+            try:
+                torch = self._import_torch()
+                from model import SenseVoiceSmall
+                from funasr.utils.postprocess_utils import rich_transcription_postprocess
+                self._postprocess = rich_transcription_postprocess
+
+                dev = self.device
+                if str(dev).startswith("cuda") and not torch.cuda.is_available():
+                    logger.warning(f"CUDA unavailable for STT ({dev}); falling back to cpu")
+                    dev = "cpu"
+                t0 = time.perf_counter()
+                logger.info(f"Loading SenseVoiceSmall from {self.model_dir} on {dev} ...")
+                model, kw = SenseVoiceSmall.from_pretrained(model=self.model_dir, device=dev)
+                model.eval()
+                use_fp16 = str(dev).startswith("cuda")
+                if use_fp16:
+                    model.half()
+                kw["device"] = dev
+                self._model = model
+                self._kwargs = kw
+                self._resolved_device = dev
+                self._use_fp16 = use_fp16
+                self._last_used = time.monotonic()
+                gc.collect()
+                if use_fp16:
+                    torch.cuda.empty_cache()
+                self._trim_working_set()
+                logger.info(
+                    f"SenseVoiceSmall loaded in {time.perf_counter() - t0:.2f}s "
+                    f"(device={dev}, fp16={use_fp16})"
+                )
+                return self._model, self._kwargs
+            finally:
+                self._loading = False
+
+    def unload_stt(self) -> bool:
+        with self._lock:
+            if self._model is None:
+                return False
+            self._model = None
+            self._kwargs = None
+            gc.collect()
+            if self._torch is not None and self._torch.cuda.is_available():
+                self._torch.cuda.empty_cache()
+            self._trim_working_set()
+            logger.info("[stt] unloaded SenseVoiceSmall from GPU/RAM after idle")
+            return True
+
+    @staticmethod
+    def _trim_working_set() -> None:
+        if os.name == "nt":
+            try:
+                import ctypes
+                k32 = ctypes.windll.kernel32
+                k32.GetCurrentProcess.restype = ctypes.c_void_p
+                psapi = ctypes.windll.psapi
+                psapi.EmptyWorkingSet.argtypes = [ctypes.c_void_p]
+                psapi.EmptyWorkingSet.restype = ctypes.c_bool
+                psapi.EmptyWorkingSet(k32.GetCurrentProcess())
+            except Exception:
+                pass
+
+    def maybe_unload_if_idle(self) -> bool:
+        if self.idle_unload_s <= 0 or self._model is None or self._loading:
+            return False
+        if self._last_used and (time.monotonic() - self._last_used) >= self.idle_unload_s:
+            return self.unload_stt()
+        return False
+
+    def prewarm_async(self):
+        """Schedule non-blocking background STT load on the single-worker executor."""
+        if self._model is not None or self._loading:
+            return
+        if self._prewarm_future is not None and not self._prewarm_future.done():
+            return
+        self._prewarm_future = self._executor.submit(self._safe_prewarm)
+
+    def _safe_prewarm(self):
+        try:
+            self.ensure_stt()
+        except Exception as exc:
+            logger.warning(f"[stt] background prewarm failed: {exc}")
+
+    def infer_single(self, audio_np: np.ndarray) -> Tuple[str, str]:
+        if audio_np.size == 0:
+            return "", ""
+        model, kw = self.ensure_stt()
+        torch = self._torch
+        tensor = torch.from_numpy(audio_np)
+        with torch.inference_mode():
+            res = model.inference(
+                data_in=[tensor],
+                language="auto",
+                use_itn=True,
+                ban_emo_unk=False,
+                key=["dlg"],
+                fs=TARGET_FS,
+                **kw,
+            )
+        self._last_used = time.monotonic()
+        if not res or not res[0]:
+            return "", ""
+        raw = res[0][0]["text"]
+        clean = re.sub(regex, "", raw, 0, re.MULTILINE).strip()
+        return clean, raw
+
+    def infer_files(self, file_payloads: list, keys_list: list, lang: str, use_itn: bool):
+        model, kw = self.ensure_stt()
+        torch = self._torch
+        audios = []
+        audio_lengths = []
+        for fname, file_bytes in file_payloads:
+            data_np, audio_fs = sf.read(BytesIO(file_bytes), dtype="float32")
+            audio_tensor = torch.from_numpy(data_np)
+            if audio_tensor.dim() == 1:
+                audio_tensor = audio_tensor.unsqueeze(0)
+            else:
+                audio_tensor = audio_tensor.T
+            if audio_fs != TARGET_FS:
+                import torchaudio
+                resampler = torchaudio.transforms.Resample(orig_freq=audio_fs, new_freq=TARGET_FS)
+                audio_tensor = resampler(audio_tensor)
+            audio_tensor = audio_tensor.mean(0)
+            audios.append(audio_tensor)
+            audio_lengths.append(len(audio_tensor) / TARGET_FS)
+        t0 = time.perf_counter()
+        with torch.inference_mode():
+            res = model.inference(
+                data_in=audios,
+                language=lang,
+                use_itn=use_itn,
+                ban_emo_unk=False,
+                key=keys_list,
+                fs=TARGET_FS,
+                **kw,
+            )
+        self._last_used = time.monotonic()
+        elapsed = time.perf_counter() - t0
+        if not res:
+            return [], audio_lengths, elapsed
+        for it in res[0]:
+            it["raw_text"] = it["text"]
+            it["clean_text"] = re.sub(regex, "", it["text"], 0, re.MULTILINE)
+            it["text"] = self._postprocess(it["text"])
+        return res[0], audio_lengths, elapsed
+
+    def cuda_info(self) -> Tuple[bool, Optional[str]]:
+        if self._torch is None:
+            return str(self.device).startswith("cuda"), None
+        ok = bool(self._torch.cuda.is_available())
+        name = self._torch.cuda.get_device_name(0) if ok else None
+        return ok, name
+
+
+_stt = STTManager(MODEL_DIR, DEVICE, idle_unload_s=SPEECH_IDLE_UNLOAD_S)
+_shared_http: Optional[aiohttp.ClientSession] = None
+_stt_watchdog_task = None
+_tts_prewarm_inflight = False
+_tts_prewarm_last = 0.0
+
+
+async def _get_http() -> aiohttp.ClientSession:
+    global _shared_http
+    if _shared_http is None or _shared_http.closed:
+        connector = aiohttp.TCPConnector(limit=32, keepalive_timeout=30)
+        _shared_http = aiohttp.ClientSession(connector=connector)
+    return _shared_http
+
+
+def _prewarm_tts_soon():
+    """Fire-and-forget POST /api/warmup to TTS so an idle-unloaded voice reloads during LLM TTFT."""
+    global _tts_prewarm_inflight, _tts_prewarm_last
+    now = time.monotonic()
+    if not TTS_URL or _tts_prewarm_inflight or (now - _tts_prewarm_last) < 5.0:
+        return
+    _tts_prewarm_inflight = True
+    _tts_prewarm_last = now
+
+    async def _go():
+        global _tts_prewarm_inflight
+        try:
+            client = await _get_http()
+            async with client.post(
+                TTS_URL.rstrip("/") + "/api/warmup",
+                timeout=aiohttp.ClientTimeout(total=3),
+            ):
+                pass
+        except Exception:
+            pass
+        finally:
+            _tts_prewarm_inflight = False
+
+    try:
+        asyncio.get_running_loop().create_task(_go())
+    except RuntimeError:
+        _tts_prewarm_inflight = False
+
+
+async def _stt_idle_watchdog():
+    while True:
+        await asyncio.sleep(15.0)
+        try:
+            if _stt.idle_unload_s > 0 and _stt.is_loaded and not _stt.is_loading:
+                busy = any(getattr(s, "_state", "IDLE") != "IDLE" for s in list(_dialog_sessions))
+                if not busy:
+                    loop = asyncio.get_running_loop()
+                    await loop.run_in_executor(_stt._executor, _stt.maybe_unload_if_idle)
+        except asyncio.CancelledError:
+            return
+        except Exception as exc:
+            logger.debug(f"[stt] watchdog error: {exc}")
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    global _stt_watchdog_task, _shared_http
+    _stt_watchdog_task = asyncio.create_task(_stt_idle_watchdog())
+    try:
+        yield
+    finally:
+        if _stt_watchdog_task is not None:
+            _stt_watchdog_task.cancel()
+        if _shared_http is not None and not _shared_http.closed:
+            await _shared_http.close()
+        _stt._executor.shutdown(wait=False)
+
 
 # Clone identity (BUILD_SPEC A / CONTRACT §3.12): reported by /health and required from the
 # brain's /api/build_f/status, so this speech layer never proxies the Build F control's brain.
@@ -162,6 +462,7 @@ app = FastAPI(
     description="OpenAmika's speech gateway: speech recognition (SenseVoiceSmall), her web pages, and the link to her "
                 "brain and her voice",
     version="1.0.0",
+    lifespan=_app_lifespan,
 )
 
 app.add_middleware(
@@ -223,7 +524,7 @@ def _ui_page(name: str):
 
 @app.get("/", response_class=HTMLResponse)
 async def root():
-    if _ui_page("use.html") is not None:
+    if (UI_DIR / "use.html").is_file():
         return RedirectResponse(url="/use", status_code=307)
     return HTMLResponse("<h1>OpenAmika</h1><p>ui/use.html not found</p>")
 
@@ -278,13 +579,18 @@ async def build_f_flow():
 
 @app.get("/health")
 async def health():
+    cuda_ok, gpu_name = _stt.cuda_info()
     return {
         "status": "ok",
         "app": APP_NAME,
         "model": MODEL_DIR,
-        "device": DEVICE,
-        "cuda_available": torch.cuda.is_available(),
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        "device": _stt._resolved_device or DEVICE,
+        "cuda_available": cuda_ok,
+        "gpu_name": gpu_name,
+        "stt_loaded": _stt.is_loaded,
+        "stt_loading": _stt.is_loading,
+        "stt_fp16": _stt._use_fp16,
+        "stt_idle_unload_s": _stt.idle_unload_s,
     }
 
 
@@ -299,27 +605,10 @@ async def asr(
         raise HTTPException(status_code=400, detail="No audio file was sent.")
 
     request_start = time.time()
-    audios = []
-    audio_lengths = []
-
+    file_payloads = []
     for file in files:
         try:
-            file_bytes = await file.read()
-            file_io = BytesIO(file_bytes)
-            data_np, audio_fs = sf.read(file_io, dtype="float32")
-            audio_tensor = torch.from_numpy(data_np)
-            if audio_tensor.dim() == 1:
-                audio_tensor = audio_tensor.unsqueeze(0)
-            else:
-                audio_tensor = audio_tensor.T
-
-            if audio_fs != TARGET_FS:
-                resampler = torchaudio.transforms.Resample(orig_freq=audio_fs, new_freq=TARGET_FS)
-                audio_tensor = resampler(audio_tensor)
-
-            audio_tensor = audio_tensor.mean(0)
-            audios.append(audio_tensor)
-            audio_lengths.append(len(audio_tensor) / TARGET_FS)
+            file_payloads.append((file.filename, await file.read()))
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"Could not read the audio file {file.filename}: {str(e)}")
 
@@ -331,31 +620,18 @@ async def asr(
     else:
         key = keys.split(",")
 
-    inference_start = time.time()
+    loop = asyncio.get_running_loop()
     try:
-        res = m.inference(
-            data_in=audios,
-            language=lang,
-            use_itn=use_itn,
-            ban_emo_unk=False,
-            key=key,
-            fs=TARGET_FS,
-            **kwargs,
+        items, audio_lengths, inference_elapsed = await loop.run_in_executor(
+            _stt._executor, _stt.infer_files, file_payloads, key, lang, use_itn
         )
     except Exception as e:
         logger.error(f"Inference failed: {e}")
         raise HTTPException(status_code=500, detail=f"Speech recognition failed: {str(e)}")
 
-    inference_elapsed = time.time() - inference_start
     total_elapsed = time.time() - request_start
-
-    if len(res) == 0:
+    if not items:
         return {"result": [], "meta": {"inference_time": inference_elapsed, "total_time": total_elapsed}}
-
-    for it in res[0]:
-        it["raw_text"] = it["text"]
-        it["clean_text"] = re.sub(regex, "", it["text"], 0, re.MULTILINE)
-        it["text"] = rich_transcription_postprocess(it["text"])
 
     logger.info(
         f"ASR completed: {len(files)} file(s), "
@@ -365,7 +641,7 @@ async def asr(
     )
 
     return {
-        "result": res[0],
+        "result": items,
         "meta": {
             "inference_time": round(inference_elapsed, 3),
             "total_time": round(total_elapsed, 3),
@@ -426,28 +702,12 @@ def _asr_sync(audio_np: np.ndarray) -> Tuple[str, str]:
     """同步运行 SenseVoice 推理。返回 (clean_text, raw_text)。
     raw_text 包含 <|HAPPY|><|zh|> 这样的 tags，供前端解析情感/语言/事件。
     """
-    if audio_np.size == 0:
-        return "", ""
-    tensor = torch.from_numpy(audio_np)
-    res = m.inference(
-        data_in=[tensor],
-        language="auto",
-        use_itn=True,
-        ban_emo_unk=False,
-        key=["dlg"],
-        fs=TARGET_FS,
-        **kwargs,
-    )
-    if not res or not res[0]:
-        return "", ""
-    raw = res[0][0]["text"]
-    clean = re.sub(regex, "", raw, 0, re.MULTILINE).strip()
-    return clean, raw
+    return _stt.infer_single(audio_np)
 
 
 async def _asr_async(audio_np: np.ndarray) -> Tuple[str, str]:
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(None, _asr_sync, audio_np)
+    return await loop.run_in_executor(_stt._executor, _asr_sync, audio_np)
 
 
 # ---------------------------- Hane（AI Core）对接 ---------------------------- #
@@ -1237,11 +1497,163 @@ async def tts_probe():
     """Lightweight reachability check of the configured TTS server (Setup page health)."""
     info = {"url": TTS_URL, "character": TTS_CHARACTER_ID}
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3)) as client:
-            async with client.get(TTS_URL.rstrip("/") + "/ping", allow_redirects=False) as response:
-                return {**info, "ok": response.status == 200, "status": response.status}
+        client = await _get_http()
+        async with client.get(TTS_URL.rstrip("/") + "/ping", allow_redirects=False,
+                              timeout=aiohttp.ClientTimeout(total=3)) as response:
+            return {**info, "ok": response.status == 200, "status": response.status}
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
         return {**info, "ok": False, "error": str(error)[:200]}
+
+
+def _read_settings_json() -> dict:
+    try:
+        if SETTINGS_PATH.is_file():
+            raw = json.loads(SETTINGS_PATH.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def _write_settings_json(data: dict) -> bool:
+    if not SETTINGS_PATH.is_file():
+        return False
+    tmp = SETTINGS_PATH.with_name(SETTINGS_PATH.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, SETTINGS_PATH)
+    return True
+
+
+@app.get("/api/resource_settings")
+async def resource_settings_get():
+    """Live idle-unload timeouts and load status for STT, TTS, and Vision."""
+    cfg = _read_settings_json()
+    vis_cfg = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
+    vis_idle_s = int(vis_cfg.get("idle_unload_s", 300)) if str(vis_cfg.get("idle_unload_s", 300)).isdigit() else 300
+    tts_state = None
+    vis_state = None
+    client = await _get_http()
+    if TTS_URL:
+        try:
+            async with client.get(TTS_URL.rstrip("/") + "/api/health", timeout=aiohttp.ClientTimeout(total=2)) as r:
+                if r.status == 200:
+                    tts_state = await r.json()
+        except Exception:
+            pass
+    if VLM_URL:
+        try:
+            async with client.get(f"{VLM_URL}/api/health", timeout=aiohttp.ClientTimeout(total=2)) as r:
+                if r.status == 200:
+                    vis_state = await r.json()
+                    if isinstance(vis_state, dict) and "idle_unload_s" in vis_state:
+                        vis_idle_s = int(vis_state["idle_unload_s"])
+        except Exception:
+            pass
+    return {
+        "ok": True,
+        "speech_idle_unload_s": _stt.idle_unload_s,
+        "vision_idle_unload_s": vis_idle_s,
+        "stt_loaded": _stt.is_loaded,
+        "tts_loaded": bool(tts_state.get("loaded")) if isinstance(tts_state, dict) else None,
+        "tts_status": tts_state.get("status") if isinstance(tts_state, dict) else None,
+        "vision_loaded": bool(vis_state.get("model_loaded")) if isinstance(vis_state, dict) else None,
+        "vision_status": vis_state.get("status") if isinstance(vis_state, dict) else None,
+    }
+
+
+@app.post("/api/resource_settings")
+async def resource_settings_set(request: Request):
+    """Update speech (STT+TTS) and vision idle-unload timeouts live and persist to settings.json."""
+    expected_origin = f"{request.url.scheme}://{request.url.netloc}"
+    if request.headers.get("origin") != expected_origin or request.headers.get("x-build-f-action") != "resource-settings":
+        raise HTTPException(status_code=403, detail="Use the OpenAmika Setup page for this action.")
+    try:
+        body = await request.json()
+    except Exception:
+        raise HTTPException(status_code=400, detail="Invalid JSON body.")
+    if not isinstance(body, dict):
+        raise HTTPException(status_code=400, detail="Expected a JSON object.")
+
+    updates = {}
+    if "speech_idle_unload_s" in body:
+        try:
+            val = max(0, min(86400, int(body["speech_idle_unload_s"])))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="speech_idle_unload_s must be an integer (0..86400).")
+        _stt.idle_unload_s = val
+        updates["speech_idle_unload_s"] = val
+    if "vision_idle_unload_s" in body:
+        try:
+            val = max(0, min(86400, int(body["vision_idle_unload_s"])))
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="vision_idle_unload_s must be an integer (0..86400).")
+        updates["vision_idle_unload_s"] = val
+
+    client = await _get_http()
+    pushed = {}
+    if "speech_idle_unload_s" in updates and TTS_URL:
+        try:
+            async with client.post(
+                TTS_URL.rstrip("/") + "/api/config",
+                json={"idle_unload_s": updates["speech_idle_unload_s"]},
+                timeout=aiohttp.ClientTimeout(total=2),
+            ) as r:
+                pushed["tts"] = r.status == 200
+        except Exception:
+            pushed["tts"] = False
+    if "vision_idle_unload_s" in updates and VLM_URL:
+        try:
+            async with client.post(
+                f"{VLM_URL}/api/config",
+                json={"idle_unload_s": updates["vision_idle_unload_s"]},
+                timeout=aiohttp.ClientTimeout(total=2),
+            ) as r:
+                pushed["vision"] = r.status == 200
+        except Exception:
+            pushed["vision"] = False
+
+    saved = False
+    cfg = _read_settings_json()
+    if cfg:
+        if "speech_idle_unload_s" in updates:
+            cfg["speech_idle_unload_s"] = updates["speech_idle_unload_s"]
+        if "vision_idle_unload_s" in updates and isinstance(cfg.get("vision"), dict):
+            cfg["vision"]["idle_unload_s"] = updates["vision_idle_unload_s"]
+        try:
+            saved = _write_settings_json(cfg)
+        except Exception as exc:
+            logger.warning(f"[settings] failed to persist resource settings: {exc}")
+
+    return {"ok": True, **updates, "pushed": pushed, "saved": saved}
+
+
+@app.post("/api/resource_unload")
+async def resource_unload_now(request: Request):
+    """Manually unload idle STT, TTS, and Vision models from GPU/RAM immediately."""
+    expected_origin = f"{request.url.scheme}://{request.url.netloc}"
+    if request.headers.get("origin") != expected_origin or request.headers.get("x-build-f-action") != "resource-unload":
+        raise HTTPException(status_code=403, detail="Use the OpenAmika Setup page for this action.")
+    loop = asyncio.get_running_loop()
+    stt_unloaded = await loop.run_in_executor(_stt._executor, _stt.unload_stt)
+    tts_unloaded = False
+    vision_unloaded = False
+    client = await _get_http()
+    if TTS_URL:
+        try:
+            async with client.post(TTS_URL.rstrip("/") + "/api/unload", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status == 200:
+                    tts_unloaded = bool((await r.json()).get("unloaded"))
+        except Exception:
+            pass
+    if VLM_URL:
+        try:
+            async with client.post(f"{VLM_URL}/api/unload", timeout=aiohttp.ClientTimeout(total=5)) as r:
+                if r.status == 200:
+                    vision_unloaded = bool((await r.json()).get("unloaded"))
+        except Exception:
+            pass
+    return {"ok": True, "unloaded": {"stt": stt_unloaded, "tts": tts_unloaded, "vision": vision_unloaded}}
 
 
 # ---------------------- one-shot speech: the first-run wizard, name previews ---------------------- #
@@ -1480,6 +1892,8 @@ class HaneClient:
         if my_partial:
             payload["my_partial"] = my_partial
         try:
+            if getattr(self.session, "voice_output", True) and "_prewarm_tts_soon" in globals():
+                _prewarm_tts_soon()
             await self.sio.emit("inject" if deep_only else "message", payload)
             if turn_id == self.session._committed_turn_id:
                 await self.session.consume_context(turn_id)
@@ -1737,7 +2151,7 @@ def _avatar_stage_config(cfg: dict) -> dict:
     return out
 
 
-def _avatar_banks_doc(model_dir: Path) -> dict:
+def _avatar_banks_doc(model_dir: Path, *, include_banks: bool = True) -> dict:
     doc = {"config": {}, "banks": {}}
     f = model_dir / "banks.json"
     if f.is_file():
@@ -1748,6 +2162,8 @@ def _avatar_banks_doc(model_dir: Path) -> dict:
                 doc["banks"] = raw.get("banks") if isinstance(raw.get("banks"), dict) else {}
         except Exception:
             logger.warning(f"[avatar] unreadable banks.json in {model_dir.name}; using convention defaults")
+    if not include_banks:
+        return doc
     stems = sorted(p.name[:-len(".motion3.json")] for p in model_dir.rglob("*.motion3.json"))
     banks = doc["banks"]
     for key in voice_adapter.V2_KEYS:
@@ -1773,7 +2189,7 @@ async def avatar_models():
             if not m3:
                 continue
             rel = m3.relative_to(d).as_posix()
-            doc = _avatar_banks_doc(d)
+            doc = _avatar_banks_doc(d, include_banks=False)
             cfg = doc["config"]
             models.append({
                 "id": d.name,
@@ -2187,22 +2603,38 @@ def vision_note_user_lang(lang: str):
     _vision_broadcast_prompt()
 
 
+_vision_camera_event: Optional[asyncio.Event] = None
+
+
+def _vision_wake_poller():
+    if _vision_camera_event is not None:
+        _vision_camera_event.set()
+
+
 async def _vision_poll_loop():
-    """Poll the vision service for the latest description (like the orchestrator did)."""
+    """Poll the vision service for the latest description only while a camera is connected."""
+    global _vision_camera_event
+    if _vision_camera_event is None:
+        _vision_camera_event = asyncio.Event()
     timeout = aiohttp.ClientTimeout(total=2)
     while True:
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as client:
-                while True:
-                    try:
-                        async with client.get(f"{VLM_URL}/api/latest") as resp:
-                            data = await resp.json()
-                        desc = (data.get("description") or "").strip()
-                        if desc and data.get("ok"):
-                            _vision_take(desc)
-                    except Exception:
-                        pass
-                    await asyncio.sleep(0.7)
+            if _vision_camera_clients <= 0:
+                _vision_camera_event.clear()
+                await _vision_camera_event.wait()
+                continue
+            client = await _get_http()
+            try:
+                async with client.get(f"{VLM_URL}/api/latest", timeout=timeout) as resp:
+                    data = await resp.json()
+                desc = (data.get("description") or "").strip()
+                if desc and data.get("ok"):
+                    _vision_take(desc)
+            except Exception:
+                pass
+            await asyncio.sleep(0.7)
+        except asyncio.CancelledError:
+            return
         except Exception:
             await asyncio.sleep(2.0)
 
@@ -2210,7 +2642,7 @@ async def _vision_poll_loop():
 def _ensure_vision_poller():
     global _vision_poll_task
     if VLM_URL and (_vision_poll_task is None or _vision_poll_task.done()):
-        _vision_poll_task = asyncio.get_event_loop().create_task(_vision_poll_loop())
+        _vision_poll_task = asyncio.get_running_loop().create_task(_vision_poll_loop())
 
 
 @app.websocket("/ws/camera")
@@ -2219,6 +2651,7 @@ async def ws_camera(ws: WebSocket):
     await ws.accept()
     _ensure_vision_poller()
     _vision_camera_joined()
+    _vision_wake_poller()
     logger.info("[vision] camera client connected")
     try:
         while True:
@@ -2270,13 +2703,12 @@ async def ws_vlm_feed(ws: WebSocket):
 
 @app.get("/api/vision")
 async def vision_status():
-    _ensure_vision_poller()
     service = None
     if VLM_URL:
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=2)) as client:
-                async with client.get(f"{VLM_URL}/api/health") as resp:
-                    service = await resp.json()
+            client = await _get_http()
+            async with client.get(f"{VLM_URL}/api/health", timeout=aiohttp.ClientTimeout(total=2)) as resp:
+                service = await resp.json()
         except Exception:
             service = None
     age = (time.time() - _vision_desc_ts) if _vision_desc_ts else None
@@ -2908,7 +3340,7 @@ class DialogSession:
         # IDLE 时的滚动缓冲：开口那一刻把它塞到 speech_frames 前面
         pad_frames = max(1, int(self.PRE_SPEECH_PAD_MS / self.FRAME_MS))
         self._pre_buffer: deque = deque(maxlen=pad_frames)
-        vad_model.reset_states()
+        (globals()["_stt"].reset_vad() if "_stt" in globals() else vad_model.reset_states())
         # AI Core 对接
         # turn_id 格式：YYYYMMDD-HHMMSS-N（N 是本连接累计的轮数）。
         # 方便 Hane 端历史记录按 id 回看时间，不精确到毫秒。
@@ -3070,7 +3502,7 @@ class DialogSession:
         self._last_partial_raw = ""
         self._pending_partial = None
         self._pre_buffer.clear()
-        vad_model.reset_states()
+        (globals()["_stt"].reset_vad() if "_stt" in globals() else vad_model.reset_states())
         # MAX_UTTERANCE 强制 reset / 离线兜底 / force_stop 等异常路径也清锚点，
         # 避免陈旧 my_partial 带到下一轮。protect 成功的正常路径不走这里，
         # my_partial 的清空由 _protect_after_first_audio 负责。
@@ -3090,16 +3522,26 @@ class DialogSession:
         if not data:
             return
         self._leftover.extend(data)
-        while len(self._leftover) >= self.FRAME_BYTES:
-            raw = bytes(self._leftover[:self.FRAME_BYTES])
-            del self._leftover[:self.FRAME_BYTES]
-            pcm16 = np.frombuffer(raw, dtype="<i2")
-            pcm_f32 = pcm16.astype(np.float32) / 32768.0
-            await self._on_frame(pcm_f32)
+        total = len(self._leftover)
+        n_frames = total // self.FRAME_BYTES
+        if n_frames <= 0:
+            return
+        consumed = n_frames * self.FRAME_BYTES
+        pcm16 = np.frombuffer(self._leftover, dtype="<i2", count=n_frames * self.FRAME_SAMPLES)
+        frames = pcm16.astype(np.float32)
+        frames *= np.float32(1.0 / 32768.0)
+        del self._leftover[:consumed]
+        for i in range(n_frames):
+            base = i * self.FRAME_SAMPLES
+            await self._on_frame(frames[base:base + self.FRAME_SAMPLES])
 
     async def _on_frame(self, frame: np.ndarray):
-        with torch.no_grad():
-            prob = vad_model(torch.from_numpy(frame), self.SAMPLE_RATE).item()
+        stt_mgr = globals().get("_stt")
+        if stt_mgr is not None:
+            prob = stt_mgr.vad_prob(frame, self.SAMPLE_RATE)
+        else:
+            with torch.no_grad():
+                prob = vad_model(torch.from_numpy(frame), self.SAMPLE_RATE).item()
 
         # 阈值迟滞：IDLE 时用高阈值，已在说话时用低阈值
         if self._state == "IDLE":
@@ -3109,6 +3551,11 @@ class DialogSession:
 
         if is_speech:
             if self._state == "IDLE":
+                # Speech onset: pre-warm STT (and TTS if voice is on) asynchronously while user speaks.
+                if stt_mgr is not None:
+                    stt_mgr.prewarm_async()
+                if getattr(self, "voice_output", True) and "_prewarm_tts_soon" in globals():
+                    _prewarm_tts_soon()
                 # AI 正在说话时，真打断要经过"迟到确认"门控：
                 # 先攒 0.4s 探针，期间短暂爆发（咳嗽/清嗓）直接吃掉；过了 0.4s 仍在
                 # 说话 -> 真打断。细节在 _gate_handle_probe，返回 False 代表"还没穿透"。
@@ -3178,7 +3625,7 @@ class DialogSession:
                         logger.info(f"[dlg {self._peer}] interrupt AI, my_partial={mp!r}")
                     # 和 IDLE→SPEAKING 一样重置音频，并拼 pre_buffer
                     self._speech_frames = []
-                    vad_model.reset_states()
+                    (globals()["_stt"].reset_vad() if "_stt" in globals() else vad_model.reset_states())
                 self._committed_turn_id = None
                 self._reset_tts_for_new_turn()
                 # 用户开口接管 = 缓存的念弹幕/SC 已过时，整片丢弃，绝不迟到乱念
@@ -4076,7 +4523,7 @@ class DialogSession:
             self._last_partial_raw = ""
             self._pending_partial = None
             self._pre_buffer.clear()
-            vad_model.reset_states()
+            (globals()["_stt"].reset_vad() if "_stt" in globals() else vad_model.reset_states())
 
     async def _tts_first_audio_watchdog(
         self, task_id: str, turn_id_at_request: Optional[str],

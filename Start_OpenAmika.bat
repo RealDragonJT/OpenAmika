@@ -14,7 +14,13 @@ if not exist "settings.json" (
     exit /b 1
 )
 set "PY="
-for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "(Get-Content settings.json -Raw | ConvertFrom-Json).brain_python"`) do set "PY=%%P"
+if exist "envs\brain\Scripts\python.exe" (
+    findstr /i /c:"\"brain_python\"" settings.json | findstr /i /c:"envs\\brain\\Scripts\\python.exe" >nul 2>&1
+    if not errorlevel 1 set "PY=envs\brain\Scripts\python.exe"
+)
+if not defined PY (
+    for /f "usebackq delims=" %%P in (`powershell -NoProfile -Command "(Get-Content settings.json -Raw | ConvertFrom-Json).brain_python"`) do set "PY=%%P"
+)
 if not defined PY (
     echo Could not read brain_python from settings.json
     pause
