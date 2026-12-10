@@ -34,12 +34,16 @@
     // tts
     try {
       const p = await getJSON("/api/tts_probe");
-      add(p.ok ? "ok" : "err", "TTS", `${p.url} · ${p.character}${p.ok ? "" : " · " + (p.error || "unreachable")}`);
+      const ttsLevel = p.ok ? "ok" : (p.starting ? "warn" : "err");
+      const ttsMeta = p.ok ? "" : (p.starting ? ` · ${p.state || "starting"}…` : " · " + (p.error || "unreachable"));
+      add(ttsLevel, "TTS", `${p.url} · ${p.character}${ttsMeta}`);
       $("ttsUrlShow").textContent = p.url;
       $("ttsCharShow").textContent = p.character;
-      $("ttsDot").className = "dot " + (p.ok ? "ok" : "err");
-      $("ttsDotNote").textContent = p.ok ? "reachable" : (p.error || "unreachable — install her voice (envs\\brain\\Scripts\\python.exe scripts\\setup_tts.py), then start OpenAmika");
-      setNavDot(2, p.ok ? "ok" : "err");
+      $("ttsDot").className = "dot " + ttsLevel;
+      $("ttsDotNote").textContent = p.ok
+        ? "reachable"
+        : (p.starting ? `${p.state || "starting"} voice server…` : (p.error || "unreachable — install her voice (envs\\brain\\Scripts\\python.exe scripts\\setup_tts.py), then start OpenAmika"));
+      setNavDot(2, ttsLevel);
     } catch (_) { add("err", "TTS", "probe failed"); setNavDot(2, "err"); }
     // avatar + tools
     try {
@@ -68,6 +72,14 @@
     } catch (_) {}
   }
   $("healthRefresh").addEventListener("click", health);
+  let _lastHealthSig = "";
+  if (window.OA && window.OA.onHealth) {
+    window.OA.onHealth((level, items) => {
+      const sig = level + ":" + (items || []).map((i) => i.name + "=" + i.level).join(",");
+      if (_lastHealthSig && sig !== _lastHealthSig) health();
+      _lastHealthSig = sig;
+    });
+  }
   health();
 
   // ───────────────────── vision ─────────────────────

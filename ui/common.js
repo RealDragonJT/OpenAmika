@@ -172,7 +172,7 @@
   // console lights. Click it for the list of what is wrong. Every page shares this poll.
   const LEVEL_RANK = { ok: 0, warn: 1, err: 2 };
   const LEVEL_LABEL = { ok: "System Ready", warn: "Warnings", err: "System Failures" };
-  const health = { level: null, items: [], listeners: new Set(), timer: null, pop: null };
+  const health = { level: null, starting: false, items: [], listeners: new Set(), timer: null, pop: null, inflight: null, startedAt: Date.now() };
 
   // The OpenRouter key's balance as one short phrase and a light: OpenRouter is prepaid, so a key on an account
   // without credits makes every reply fail ({credits} from /api/build_f/openrouter_key?credits=1 or the key save).
@@ -204,8 +204,30 @@
   }
 
   async function healthCheck() {
+    if (health.inflight) return health.inflight;
+    health.inflight = _runHealthCheck().finally(() => { health.inflight = null; });
+    return health.inflight;
+  }
+
+  async function _runHealthCheck() {
     const items = [];
-    const add = (level, name, detail) => items.push({ level, name, detail });
+    let anyStarting = false;
+    const add = (level, name, detail, starting) => {
+      if (starting) anyStarting = true;
+      items.push({ level, name, detail, starting: !!starting });
+    };
+    // Fetch pre-flight early so we know which services the launcher is still starting.
+    let preflight = null;
+    try { preflight = await getJSON("/api/preflight"); } catch (_) {}
+    const preflightStarting = (needle) => {
+      for (const c of ((preflight && preflight.checks) || [])) {
+        const n = String(c.name || "").toLowerCase();
+        const d = String(c.detail || "").toLowerCase();
+        if (n.includes(needle) && (d.includes("will be started") || d.includes("starting"))) return true;
+      }
+      return false;
+    };
+
     // brain (via the gateway's proxy): templates and memory
     try {
       const s = await getJSON("/api/build_f/status");
@@ -260,8 +282,15 @@
     // TTS
     try {
       const p = await getJSON("/api/tts_probe");
-      add(p.ok ? "ok" : "err", "TTS (her voice)", p.ok ? p.url : "unreachable at " + p.url +
-        " — not installed (envs\\brain\\Scripts\\python.exe scripts\\setup_tts.py) or not running yet (~20 s after a start); see logs/tts.log");
+      if (p.ok) {
+        add("ok", "TTS (her voice)", p.url);
+      } else if (p.starting || preflightStarting("tts") || preflightStarting("voice")) {
+        const phase = p.state && p.state !== "starting" ? p.state + " voice model…" : "starting voice server…";
+        add("warn", "TTS (her voice)", phase + " (" + p.url + ")", true);
+      } else {
+        add("err", "TTS (her voice)", "unreachable at " + p.url +
+          " — not installed (envs\\brain\\Scripts\\python.exe scripts\\setup_tts.py) or not running yet (~20 s after a start); see logs/tts.log");
+      }
     } catch (_) { add("err", "TTS (her voice)", "probe failed"); }
     // her Live2D model: the Use page's stage needs one; scripts/setup_tts.py installs hers together with her voice
     try {
@@ -271,16 +300,19 @@
         : "none in avatar/models/ — run envs\\brain\\Scripts\\python.exe scripts\\setup_tts.py (her voice and Live2D model), then reload");
     } catch (_) { add("err", "Live2D model", "model list unavailable"); }
     // the launcher's pre-flight: whatever was not green when the stack started
-    try {
-      const p = await getJSON("/api/preflight");
-      for (const c of (p.checks || [])) {
-        if (c.level && c.level !== "ok") add(c.level === "err" ? "err" : "warn", "Startup: " + c.name, c.detail || "");
+    if (preflight) {
+      for (const c of (preflight.checks || [])) {
+        if (c.level && c.level !== "ok") {
+          const d = String(c.detail || "");
+          const isStart = d.toLowerCase().includes("will be started") || d.toLowerCase().includes("starting");
+          add(c.level === "err" ? "err" : "warn", "Startup: " + c.name, d, isStart);
+        }
       }
       // the launcher says why the brain did not start (its "brain start" check): the Brain row says it too
-      const why = (p.checks || []).find((c) => c.name === "brain start");
+      const why = (preflight.checks || []).find((c) => c.name === "brain start");
       const brain = items.find((it) => it.name === "Brain" && it.level === "err");
       if (why && brain) brain.detail = "not running: " + why.detail;
-    } catch (_) {}
+    }
     // messengers (optional): only a configured bot that cannot connect is a warning
     try {
       const m = await getJSON("/api/build_f/messengers");
@@ -291,10 +323,16 @@
     } catch (_) {}
     let level = "ok";
     for (const it of items) if (LEVEL_RANK[it.level] > LEVEL_RANK[level]) level = it.level;
-    health.level = level; health.items = items;
+    health.level = level; health.starting = anyStarting; health.items = items;
     renderHealth();
     for (const fn of health.listeners) { try { fn(level, items); } catch (_) {} }
     return { level, items };
+  }
+
+  function healthHeading(level) {
+    if (!level) return "Checking…";
+    if (level === "warn" && health.starting) return "Starting…";
+    return LEVEL_LABEL[level];
   }
 
   function renderHealth() {
@@ -303,8 +341,8 @@
     if (!light || !label || !button) return;
     const level = health.level || "";
     light.className = "light " + level;
-    label.textContent = level ? LEVEL_LABEL[level] : "Checking…";
-    button.title = level === "ok" ? "System Ready" : "Click for details";
+    label.textContent = healthHeading(level);
+    button.title = level === "ok" ? "System Ready" : (health.starting ? "Services starting up…" : "Click for details");
     if (health.pop) renderHealthPop();
   }
 
@@ -313,12 +351,15 @@
     if (!pop) return;
     pop.replaceChildren();
     const level = health.level || "ok";
-    pop.append(el("div", { class: "head " + level }, el("span", { class: "light " + level }), el("b", { text: LEVEL_LABEL[level] })));
+    pop.append(el("div", { class: "head " + level }, el("span", { class: "light " + level }), el("b", { text: healthHeading(level) })));
     const bad = health.items.filter((it) => it.level !== "ok");
     if (!bad.length) {
       pop.append(el("p", { class: "fine", text: "Brain, speech, voice, Live2D model and the startup checks are all green." }));
     } else {
-      pop.append(el("p", { class: "fine", text: level === "err" ? "Something she needs is down:" : "She works, but check these:" }));
+      const lead = level === "err"
+        ? "Something she needs is down:"
+        : (health.starting ? "Services are still starting up — this refreshes automatically:" : "She works, but check these:");
+      pop.append(el("p", { class: "fine", text: lead }));
       for (const it of bad) {
         pop.append(el("div", { class: "row" }, el("span", { class: "dot " + it.level }),
           el("span", { class: "name", text: it.name }), el("span", { class: "meta", text: it.detail || "" })));
@@ -343,6 +384,7 @@
     document.body.append(health.pop);
     button.setAttribute("aria-expanded", "true");
     renderHealthPop();
+    healthCheck().catch(() => {});
   }
 
   function startHealth() {
@@ -353,11 +395,17 @@
       if (health.pop && !health.pop.contains(event.target)) toggleHealthPop(false);
     });
     document.addEventListener("keydown", (event) => { if (event.key === "Escape") toggleHealthPop(false); });
+    const nextDelay = () => {
+      if (health.starting) return 2000;
+      if (health.level !== "ok" && (Date.now() - health.startedAt) < 60000) return 3000;
+      return 15000;
+    };
     const tick = () => {
       clearTimeout(health.timer);
       const run = document.hidden ? Promise.resolve() : healthCheck().catch(() => {});
-      run.finally(() => { health.timer = setTimeout(tick, 15000); });
+      run.finally(() => { health.timer = setTimeout(tick, nextDelay()); });
     };
+    document.addEventListener("visibilitychange", () => { if (!document.hidden) tick(); });
     tick();
   }
   function onHealth(fn) { health.listeners.add(fn); if (health.level) fn(health.level, health.items); }

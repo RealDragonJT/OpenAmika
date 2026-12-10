@@ -2233,6 +2233,7 @@ def main():
         max_core_timeout = max((s.timeout for s in cores), default=90)
         deadline = time.monotonic() + max_core_timeout
         ui_opened = False
+        prev_states = [(s.name, s.state) for s in everything]
         while time.monotonic() < deadline:
             tick()
             for svc in list(deferred):
@@ -2240,6 +2241,13 @@ def main():
                 if dep is None or dep.state in ('up', 'external', 'failed', 'exited', 'timeout'):
                     deferred.remove(svc)
                     start_and_watch(svc)
+            cur_states = [(s.name, s.state) for s in everything]
+            if cur_states != prev_states:
+                prev_states = cur_states
+                report.resolve(everything)
+                explain()
+                report.save()
+                write_instance(everything)
             if not ui_opened and speech_svc.state in ('up', 'external') and brain_svc.state in ('up', 'external'):
                 report.resolve(everything)
                 explain()

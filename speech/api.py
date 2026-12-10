@@ -1492,6 +1492,23 @@ async def build_f_messengers_save(request: Request):
                                   base=MESSENGERS_URL)
 
 
+def _tts_is_starting_from_preflight() -> bool:
+    """True when logs/preflight.json is fresh (<120s) and says the launcher is starting TTS."""
+    path = Path(__file__).resolve().parent.parent / "logs" / "preflight.json"
+    try:
+        if (time.time() - path.stat().st_mtime) > 120:
+            return False
+        data = json.loads(path.read_text(encoding="utf-8"))
+        for c in (data.get("checks") or []):
+            name = str(c.get("name") or "").lower()
+            detail = str(c.get("detail") or "").lower()
+            if ("tts" in name or "voice" in name) and ("will be started" in detail or "starting" in detail):
+                return True
+    except Exception:
+        pass
+    return False
+
+
 @app.get("/api/tts_probe")
 async def tts_probe():
     """Lightweight reachability check of the configured TTS server (Setup page health)."""
@@ -1500,9 +1517,16 @@ async def tts_probe():
         client = await _get_http()
         async with client.get(TTS_URL.rstrip("/") + "/ping", allow_redirects=False,
                               timeout=aiohttp.ClientTimeout(total=3)) as response:
-            return {**info, "ok": response.status == 200, "status": response.status}
+            body = (await response.text()).strip()
+            if response.status == 200:
+                return {**info, "ok": True, "starting": False, "state": "ready", "status": 200}
+            if response.status == 503 and body in ("starting", "loading", "warming"):
+                return {**info, "ok": False, "starting": True, "state": body, "status": 503}
+            return {**info, "ok": False, "starting": False, "state": body[:80] or "error", "status": response.status}
     except (aiohttp.ClientError, asyncio.TimeoutError) as error:
-        return {**info, "ok": False, "error": str(error)[:200]}
+        if _tts_is_starting_from_preflight():
+            return {**info, "ok": False, "starting": True, "state": "starting"}
+        return {**info, "ok": False, "starting": False, "error": str(error)[:200]}
 
 
 def _read_settings_json() -> dict:
