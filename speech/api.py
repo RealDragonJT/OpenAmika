@@ -3551,13 +3551,12 @@ class DialogSession:
         if n_frames <= 0:
             return
         consumed = n_frames * self.FRAME_BYTES
-        pcm16 = np.frombuffer(self._leftover, dtype="<i2", count=n_frames * self.FRAME_SAMPLES)
-        frames = pcm16.astype(np.float32)
+        frames = np.frombuffer(self._leftover, dtype="<i2", count=n_frames * self.FRAME_SAMPLES).astype(np.float32)
         frames *= np.float32(1.0 / 32768.0)
         del self._leftover[:consumed]
         for i in range(n_frames):
             base = i * self.FRAME_SAMPLES
-            await self._on_frame(frames[base:base + self.FRAME_SAMPLES])
+            await self._on_frame(frames[base:base + self.FRAME_SAMPLES].copy())
 
     async def _on_frame(self, frame: np.ndarray):
         stt_mgr = globals().get("_stt")

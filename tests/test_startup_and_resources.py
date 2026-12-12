@@ -126,3 +126,46 @@ def test_small_vlm_idle_unload_lifecycle():
     vlm._last_used = time.monotonic() - 9999.0
     assert vlm.maybe_unload_if_idle() is False
     assert vlm.is_loaded is True
+
+
+def test_feed_pcm_releases_bytearray_buffer_export():
+    """Regression test: feed_pcm must not raise BufferError when trimming self._leftover."""
+    import ast
+    import asyncio
+    import numpy as np
+
+    src = (ROOT / "speech" / "api.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    feed_src = None
+    for node in tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "DialogSession":
+            for item in node.body:
+                if isinstance(item, ast.AsyncFunctionDef) and item.name == "feed_pcm":
+                    feed_src = ast.get_source_segment(src, item)
+    assert feed_src is not None
+    # Dedent method body and bind onto a dummy session
+    import textwrap
+    ns = {"np": np}
+    exec(textwrap.dedent(feed_src), ns)
+    feed_pcm = ns["feed_pcm"]
+
+    class Dummy:
+        FRAME_SAMPLES = 512
+        FRAME_BYTES = 1024
+
+        def __init__(self):
+            self._leftover = bytearray()
+            self.seen = []
+
+        async def _on_frame(self, frame):
+            self.seen.append(frame)
+
+    d = Dummy()
+    # 2 full frames + 100 leftover bytes, then 924 bytes to complete a 3rd frame
+    chunk1 = (np.arange(1024, dtype="<i2")).tobytes() + b"\x00" * 100
+    chunk2 = b"\x00" * 924
+    asyncio.run(feed_pcm(d, chunk1))
+    assert len(d.seen) == 2 and len(d._leftover) == 100
+    asyncio.run(feed_pcm(d, chunk2))
+    assert len(d.seen) == 3 and len(d._leftover) == 0
+    assert all(f.shape == (512,) and f.dtype == np.float32 for f in d.seen)
